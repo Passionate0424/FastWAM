@@ -4,11 +4,13 @@ from functools import partial
 import numpy as np
 import torch
 from einops import rearrange
+from hydra import compose, initialize_config_dir
+from hydra.utils import instantiate
 from scipy.spatial.transform import Rotation
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from .wan_video_dit import sinusoidal_embedding_1d
+from .wan_video_dit import flash_attention, sinusoidal_embedding_1d
 
 
 GROUPS = {
@@ -17,6 +19,17 @@ GROUPS = {
     "B1": ((2, 1, 0), (0, 1, 2, 3, 4, 5), True, True),
     "B2": ((8, 1, 0), (0, 7, 8, 9, 10, 11), True, True),
 }
+
+
+def load_slow(config_dir, checkpoint_path, group, *, text_encoder):
+    with initialize_config_dir(version_base="1.3", config_dir=str(config_dir)):
+        cfg = compose(config_name="sim_libero", overrides=[
+            "task=libero_joint_2cam224_1e-4", "model=fastwam_joint", "model.skip_dit_load_from_pretrain=true",
+            "model.action_dit_pretrained_path=null", f"model.load_text_encoder={str(text_encoder).lower()}",
+        ])
+    base = instantiate(cfg.model, model_dtype=torch.bfloat16, device="cuda")
+    base.load_checkpoint(str(checkpoint_path))
+    return E006Slow(base, group)
 
 
 def advance_proprio(state, pending, steps):
@@ -58,6 +71,8 @@ class E006Slow(nn.Module):
         self.base = base
         self.group = group
         self.history_offsets, self.rope_times, self.main_only, self.committed = GROUPS[group]
+        self.prefill_layer = self._prefill_layer
+        self.action_layer = self._action_layer
         self.base.requires_grad_(False)
         for block in base.video_expert.blocks:
             for attention in (block.self_attn, block.cross_attn):
@@ -162,3 +177,90 @@ class E006Slow(nn.Module):
         video_loss = (video_loss * video_sched.training_weight(tv)).mean()
         action_loss = (action_loss * action_sched.training_weight(ta)).mean()
         return self.base.loss_lambda_video * video_loss + self.base.loss_lambda_action * action_loss
+
+    def compile_inference(self):
+        self.prefill_layer = torch.compile(self._prefill_layer, fullgraph=True, dynamic=False)
+        self.action_layer = torch.compile(self._action_layer, fullgraph=True, dynamic=False)
+
+    def _post_block(self, block, parts, mixed, context, mask):
+        residual, gate, shift, scale, mlp_gate = parts[3:8]
+        return self.base.mot._apply_expert_post_block_tensor(
+            block, residual, mixed, gate, shift, scale, mlp_gate, context, mask,
+        )
+
+    def _prefill_layer(self, video_block, action_block, video, prefix, mask):
+        vx, vf, vt, vc, vm = video
+        mot = self.base.mot
+        video_parts = mot._build_expert_attention_io(self.base.video_expert, video_block, vx, vf, vt)
+        vq, vk, vv = video_parts[:3]
+        if prefix is None:
+            video_mixed = flash_attention(vq, vk, vv, mot.num_heads, mask)
+            return self._post_block(video_block, video_parts, video_mixed, vc, vm), None, vk, vv
+
+        ax, af, at, ac, am = prefix
+        action_parts = mot._build_expert_attention_io(self.base.action_expert, action_block, ax, af, at)
+        aq, ak, av = action_parts[:3]
+        mixed = flash_attention(
+            torch.cat((vq, aq), dim=1), torch.cat((vk, ak), dim=1), torch.cat((vv, av), dim=1), mot.num_heads, mask,
+        )
+        length = vx.shape[1]
+        return (self._post_block(video_block, video_parts, mixed[:, :length], vc, vm),
+                self._post_block(action_block, action_parts, mixed[:, length:], ac, am), vk, vv)
+
+    def _action_layer(self, block, action, key, value, mask):
+        ax, af, at, ac, am = action
+        mot = self.base.mot
+        parts = mot._build_expert_attention_io(self.base.action_expert, block, ax, af, at)
+        aq, ak, av = parts[:3]
+        mixed = flash_attention(aq, torch.cat((key, ak), dim=1), torch.cat((value, av), dim=1), mot.num_heads, mask)
+        return self._post_block(block, parts, mixed, ac, am)
+
+    @torch.inference_mode()
+    def predict(self, history, prefix, proprio, context, context_mask, seed=0):
+        """预测未来三个潜槽和十六步动作，缓存一次视频层的 K/V。"""
+        device, dtype = self.base.device, self.base.torch_dtype
+        prefix = prefix.to(device, dtype=dtype)
+        if not self.committed and prefix.shape[1]:
+            raise ValueError("A0 的预测不得接收动作前缀。")
+        batch, channels, _, height, width = history.shape
+        width = width // 2 if self.main_only else width
+        action_dim = self.base.action_expert.action_dim
+        shape = (batch, channels, 3, height, width)
+        future = torch.randn(shape, generator=torch.Generator().manual_seed(seed)).to(device, dtype=dtype)
+        action = torch.randn((batch, 16, action_dim), generator=torch.Generator().manual_seed(seed)).to(device, dtype=dtype)
+        context, context_mask = self.base._append_proprio_to_context(context, context_mask, proprio)
+        vs, acs = self.base.infer_video_scheduler, self.base.infer_action_scheduler
+        video_time, video_delta = vs.build_inference_schedule(1, device, dtype)
+        action_times, action_deltas = acs.build_inference_schedule(4, device, dtype)
+
+        video = self._video_inputs(history, future, video_time.expand(batch), context, context_mask)
+        vx, *fixed_video = video[:5]
+        video_length, history_length = vx.shape[1], video[6]
+        prefix_len = prefix.shape[1]
+        clean = torch.arange(16, device=device)[None, :] < torch.full((batch, 1), prefix_len, device=device)
+        mask = self._attention_mask(history_length, video_length, clean, clean.new_zeros(batch))
+        prefill_mask = mask[:, :, :video_length + prefix_len, :video_length + prefix_len].contiguous()
+        action_mask = mask[:, :, video_length:, :]
+        prefix_inputs = None
+        if prefix_len:
+            prefix_inputs = self._action_inputs(prefix, prefix.new_zeros((batch, prefix_len)), context, context_mask)
+        keys = []
+        values = []
+        for vb, ab in zip(self.base.video_expert.blocks, self.base.action_expert.blocks, strict=True):
+            vx, px, key, value = self.prefill_layer(vb, ab, (vx, *fixed_video), prefix_inputs, prefill_mask)
+            if prefix_inputs is not None:
+                prefix_inputs = (px, *prefix_inputs[1:])
+            keys.append(key)
+            values.append(value)
+        predicted_velocity = self.base.video_expert.post(vx[:, history_length:], video[5], 3, video[7], video[8])
+        future = vs.step(predicted_velocity, video_delta[0], future)
+
+        for time, delta in zip(action_times, action_deltas, strict=True):
+            action[:, :prefix_len] = prefix
+            action_inputs = self._action_inputs(action, torch.where(clean, 0, time), context, context_mask)
+            ax, *fixed_action = action_inputs
+            for block, key, value in zip(self.base.action_expert.blocks, keys, values, strict=True):
+                ax = self.action_layer(block, (ax, *fixed_action), key, value, action_mask)
+            action = acs.step(self.base.action_expert.post(ax), delta, action)
+        action[:, :prefix_len] = prefix
+        return action, future
