@@ -23,21 +23,21 @@ class E006Fast(nn.Module):
             raise ValueError(f"未知快环输入组：{group}")
         self.group = group
         self.stem = nn.Sequential(
-            nn.Conv2d(3, 32, 3, stride=2, padding=1), nn.SiLU(),
-            nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.SiLU(),
-            nn.Conv2d(64, 112, 3, stride=2, padding=1), nn.SiLU(),
-            nn.Conv2d(112, 256, 3, stride=2, padding=1), nn.SiLU(),
+            nn.Conv2d(3, 32, 3, stride=2, padding=1), nn.SiLU(inplace=True),
+            nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.SiLU(inplace=True),
+            nn.Conv2d(64, 112, 3, stride=2, padding=1), nn.SiLU(inplace=True),
+            nn.Conv2d(112, 256, 3, stride=2, padding=1), nn.SiLU(inplace=True),
             nn.AdaptiveAvgPool2d(1), nn.Flatten(1),
         )
         self.head = nn.Sequential(
-            nn.Linear(367, 800), nn.SiLU(),
-            nn.Linear(800, 1024), nn.SiLU(),
-            nn.Linear(1024, 380), nn.SiLU(), nn.Linear(380, 7),
+            nn.Linear(367, 512), nn.SiLU(inplace=True),
+            nn.Linear(512, 512), nn.SiLU(inplace=True),
+            nn.Linear(512, 192), nn.SiLU(inplace=True), nn.Linear(192, 7),
         )
 
     def forward(self, wrist, proprio, base_action, reference, residual):
         dtype = self.stem[0].weight.dtype
-        image = wrist.to(dtype=dtype, memory_format=torch.channels_last) * (2 / 255) - 1
+        image = wrist.to(dtype=dtype, memory_format=torch.channels_last).mul_(2 / 255).sub_(1)
         image_feature = self.stem(image)
         if self.group != "D2":
             reference = torch.zeros_like(reference)
