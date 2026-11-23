@@ -15,6 +15,8 @@ from .utils.normalizer import LinearNormalizer, load_dataset_stats_from_json
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 ACTION_HORIZON = 16
 SLOT_STRIDE = 4
+FUTURE_SLOTS = ACTION_HORIZON // SLOT_STRIDE
+DYNAMIC_STATS = Path(__file__).resolve().parents[7] / "weights/libero-dynamic/fastwam_joint/history_frame/dynamic_ft3000/dataset_stats.json"
 
 
 class E006Dataset(Dataset):
@@ -28,7 +30,13 @@ class E006Dataset(Dataset):
         stats_path: Path,
         history_offsets: tuple[int, int, int],
         suites: tuple[str, ...] = SUITES,
+        *,
+        sample_stride: int = 1,
     ):
+        if sample_stride not in (1, SLOT_STRIDE):
+            raise ValueError("E006 只支持逐帧训练或固定第 0 相位的离线闭环预测。")
+        self.sample_stride = sample_stride
+        self.phase_root = latent_root.parent / "latents_phases"
         self.history_offsets = torch.tensor(history_offsets)
         self.text_root = text_root
         self.episodes = []
@@ -41,7 +49,7 @@ class E006Dataset(Dataset):
                 row = json.loads(line)
                 episode = row["episode_index"]
                 length = row["length"]
-                windows = (length - ACTION_HORIZON) // SLOT_STRIDE
+                windows = len(range(SLOT_STRIDE, length - ACTION_HORIZON, sample_stride))
                 if windows <= 0:
                     raise ValueError(f"{suite}/{episode} 不足以生成一个 16 步动作窗口。")
                 action_path = info["data_path"].format(
@@ -50,6 +58,9 @@ class E006Dataset(Dataset):
                 latent_path = latent_root / suite / f"episode_{episode:06d}.pt"
                 if not latent_path.is_file():
                     raise FileNotFoundError(latent_path)
+                phase_path = self.phase_root / suite / latent_path.name
+                if sample_stride == 1 and not phase_path.is_file():
+                    raise FileNotFoundError(phase_path)
                 self.episodes.append((suite_dir / action_path, latent_path, length, row["tasks"][0]))
                 num_samples += windows
                 self.ends.append(num_samples)
@@ -80,6 +91,18 @@ class E006Dataset(Dataset):
             encoded["latents"],
         )
 
+    @lru_cache(maxsize=64)
+    def _load_shifted(self, episode_idx):
+        _, path, frames, _ = self.episodes[episode_idx]
+        shifted = torch.load(self.phase_root / path.parent.name / path.name, map_location="cpu", weights_only=True, mmap=True)
+        if shifted["num_frames"] != frames or set(shifted["phases"]) != {1, 2, 3}:
+            raise ValueError(f"{path} 的相移潜槽与轨迹不匹配。")
+        for offset, phase in shifted["phases"].items():
+            expected = torch.arange(offset + SLOT_STRIDE, frames, SLOT_STRIDE)
+            if not torch.equal(phase["frame_indices"], expected) or phase["latents"].shape != (len(expected), 48, 14, 28):
+                raise ValueError(f"{path} 的第 {offset} 相位控制步或潜槽形状不匹配。")
+        return shifted["phases"]
+
     @lru_cache(maxsize=40)
     def _load_context(self, task):
         prompt = DEFAULT_PROMPT.format(task=task)
@@ -91,11 +114,13 @@ class E006Dataset(Dataset):
     def __getitem__(self, index):
         episode_idx = bisect_right(self.ends, index)
         first_index = self.ends[episode_idx - 1] if episode_idx else 0
-        slot = index - first_index
-        step = SLOT_STRIDE * (slot + 1)
+        step = SLOT_STRIDE + self.sample_stride * (index - first_index)
+        slot, offset = divmod(step - SLOT_STRIDE, SLOT_STRIDE)
         actions, states, latents = self._load_episode(episode_idx)
+        if offset:
+            latents = self._load_shifted(episode_idx)[offset]["latents"]
         history = latents[(slot - self.history_offsets).clamp_min(0)].transpose(0, 1)
-        future = latents[slot + 1:slot + 4].transpose(0, 1)
+        future = latents[slot + 1:slot + 1 + FUTURE_SLOTS].transpose(0, 1)
         raw_action = actions[step:step + ACTION_HORIZON]
         context, context_mask = self._load_context(self.episodes[episode_idx][3])
         return {

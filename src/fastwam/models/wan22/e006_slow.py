@@ -3,6 +3,7 @@ from functools import partial
 
 import numpy as np
 import torch
+from fastwam.datasets.lerobot.e006_dataset import FUTURE_SLOTS
 from einops import rearrange
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
@@ -14,10 +15,10 @@ from .wan_video_dit import flash_attention, sinusoidal_embedding_1d
 
 
 GROUPS = {
-    "A0": ((2, 1, 0), (0, 1, 2, 3, 4, 5), False, False),
-    "A1": ((2, 1, 0), (0, 1, 2, 3, 4, 5), False, True),
-    "B1": ((2, 1, 0), (0, 1, 2, 3, 4, 5), True, True),
-    "B2": ((8, 1, 0), (0, 7, 8, 9, 10, 11), True, True),
+    "A0": ((2, 1, 0), (0, 1, 2, 3, 4, 5, 6), False, False),
+    "A1": ((2, 1, 0), (0, 1, 2, 3, 4, 5, 6), False, True),
+    "B1": ((2, 1, 0), (0, 1, 2, 3, 4, 5, 6), True, True),
+    "B2": ((8, 1, 0), (0, 7, 8, 9, 10, 11, 12), True, True),
 }
 
 
@@ -83,6 +84,8 @@ class E006Slow(nn.Module):
             block.modulation.requires_grad_(True)
             if self.committed:
                 block.cond_gate = nn.Parameter(block.modulation.new_zeros(()))
+            for index in (0, 2):
+                block.ffn[index] = LoRALinear(block.ffn[index])
             for attention in (block.self_attn, block.cross_attn):
                 for name in ("q", "k", "v", "o"):
                     setattr(attention, name, LoRALinear(getattr(attention, name)))
@@ -96,7 +99,7 @@ class E006Slow(nn.Module):
         _, _, _, h, w = past.shape
         fw = upcoming.shape[-1]
         history_tokens = 3 * h * w
-        future_tokens = 3 * h * fw
+        future_tokens = FUTURE_SLOTS * h * fw
         timesteps = torch.cat((time.new_zeros((time.shape[0], history_tokens)), time[:, None].expand(-1, future_tokens)), dim=1)
         embeddings = expert.time_embedding(sinusoidal_embedding_1d(expert.freq_dim, timesteps.flatten())).unflatten(0, timesteps.shape)
         modulations = expert.time_projection(embeddings).unflatten(-1, (6, expert.hidden_dim))
@@ -172,7 +175,7 @@ class E006Slow(nn.Module):
             layer = partial(self._joint_layer, vb, ab)
             inputs = ((vx, vf, vt, vc, vm), (ax, af, at, ac, am), masks, history_tokens, active_rows, prefix_mask)
             vx, ax = checkpoint(layer, *inputs, use_reentrant=False) if self.training else layer(*inputs)
-        return self.base.video_expert.post(vx[:, history_tokens:], embeddings, 3, h, fw), self.base.action_expert.post(ax)
+        return self.base.video_expert.post(vx[:, history_tokens:], embeddings, FUTURE_SLOTS, h, fw), self.base.action_expert.post(ax)
 
     def forward(self, batch, state_normalizer):
         device, dtype = self.base.device, self.base.torch_dtype
@@ -195,28 +198,23 @@ class E006Slow(nn.Module):
         )
 
         video_sched, action_sched = self.base.train_video_scheduler, self.base.train_action_scheduler
-        tv = video_sched.sample_training_t(size, device, dtype)
+        tv = torch.full((size,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
         ta = action_sched.sample_training_t(size, device, dtype)
+        ta[0] = action_sched.num_train_timesteps
         video_noise, action_noise = torch.randn_like(future), torch.randn_like(action)
         clean = torch.arange(action.shape[1], device=device)[None, :] < delays.to(device)[:, None]
         noisy_action = torch.where(clean[..., None], action, action_sched.add_noise(action, action_noise, ta))
-        video = self._video_inputs(history, video_sched.add_noise(future, video_noise, tv), tv, context, context_mask)
+        video = self._video_inputs(history, video_noise, tv, context, context_mask)
         encoded_action = self._action_inputs(noisy_action, torch.where(clean, 0, ta[:, None]), context, context_mask)
         pred_video, pred_action = self._joint(video, encoded_action, clean)
 
-        previous = torch.cat((history[:, :, -1:, :, :future.shape[-1]], future[:, :, :-1]), dim=2)
-        motion = (future.float() - previous.float()).square().sum(dim=1).sqrt()
-        threshold = 2 * motion.flatten(1).median(dim=1).values[:, None, None, None]
-        foreground = 1 + 2 * (motion > threshold).float()
         video_error = (pred_video.float() - video_sched.training_target(future, video_noise, tv).float()).square().mean(dim=1)
-        foreground_loss = (video_error * foreground).flatten(1).sum(dim=1) / foreground.flatten(1).sum(dim=1)
         action_error = (pred_action.float() - action_sched.training_target(action, action_noise, ta).float()).square().mean(dim=2)
         action_mse = (action_error * ~clean).sum(dim=1) / (~clean).sum(dim=1)
-        video_loss = self.base.loss_lambda_video * (foreground_loss * video_sched.training_weight(tv)).mean()
-        action_loss = self.base.loss_lambda_action * (action_mse * action_sched.training_weight(ta)).mean()
+        video_loss = self.base.loss_lambda_video * video_error.mean()
+        action_loss = self.base.loss_lambda_action * action_mse.mean()
         return video_loss + action_loss, dict(video_loss=video_loss.detach(), action_loss=action_loss.detach(),
-                                              video_mse=video_error.detach().mean(), action_mse=action_mse.detach().mean(),
-                                              video_foreground_mse=foreground_loss.detach().mean())
+                                              video_mse=video_error.detach().mean(), action_mse=action_mse.detach().mean())
 
     def compile_inference(self):
         self.prefill_layer = torch.compile(self._prefill_layer, fullgraph=True, dynamic=False)
@@ -256,7 +254,7 @@ class E006Slow(nn.Module):
 
     @torch.inference_mode()
     def predict(self, history, prefix, proprio, context, context_mask, *, action_steps, seed=0):
-        """预测未来三个潜槽和十六步动作，缓存一次视频层的 K/V。"""
+        """预测未来四个潜槽和十六步动作，缓存一次视频层的 K/V。"""
         device, dtype = self.base.device, self.base.torch_dtype
         prefix = prefix.to(device, dtype=dtype)
         if not self.committed and prefix.shape[1]:
@@ -266,7 +264,7 @@ class E006Slow(nn.Module):
         batch, channels, _, height, width = history.shape
         width = width // 2 if self.main_only else width
         action_dim = self.base.action_expert.action_dim
-        shape = (batch, channels, 3, height, width)
+        shape = (batch, channels, FUTURE_SLOTS, height, width)
         future = torch.randn(shape, generator=torch.Generator().manual_seed(seed)).to(device, dtype=dtype)
         action = torch.randn((batch, 16, action_dim), generator=torch.Generator().manual_seed(seed)).to(device, dtype=dtype)
         context, context_mask = self.base._append_proprio_to_context(context, context_mask, proprio)
@@ -292,7 +290,7 @@ class E006Slow(nn.Module):
                 prefix_inputs = (px, *prefix_inputs[1:])
             keys.append(key)
             values.append(value)
-        predicted_velocity = self.base.video_expert.post(vx[:, history_length:], video[5], 3, video[7], video[8])
+        predicted_velocity = self.base.video_expert.post(vx[:, history_length:], video[5], FUTURE_SLOTS, video[7], video[8])
         future = vs.step(predicted_velocity, video_delta[0], future)
 
         for time, delta in zip(action_times, action_deltas, strict=True):

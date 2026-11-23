@@ -50,8 +50,9 @@ class E006ResidualDataset(Dataset):
             raise ValueError(f"{relative} 的预测控制步和训练窗口不一致。")
         if wrists.shape != (len(states), 3, 224, 224) or wrists.dtype != torch.uint8:
             raise ValueError(f"{relative} 的腕部图像与控制步不一致。")
-        future = predicted["future_main"].float()
-        indexes = torch.arange(windows)[:, None] + torch.arange(1, 4)
+        covered = EXECUTABLE_STEPS // SLOT_STRIDE
+        future = predicted["future_main"][:, :covered].float()
+        indexes = torch.arange(windows)[:, None] + torch.arange(1, covered + 1)
         live = latents[indexes, :, :, :13].float()
         reference = future.mean(dim=(-2, -1))
         residual = (live - future).mean(dim=(-2, -1))
