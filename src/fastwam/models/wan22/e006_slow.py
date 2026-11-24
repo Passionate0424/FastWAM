@@ -162,9 +162,10 @@ class E006Slow(nn.Module):
         video_mask = torch.ones((video, video), dtype=torch.bool, device=clean_action.device)
         video_mask[:history, history:] = False
         action_mask = torch.ones((batch, 1, horizon, video + horizon), dtype=torch.bool, device=clean_action.device)
-        # 所有动作均可读历史。干净前缀只读历史与干净动作，避免把待生成动作传回视频。
+        # 所有动作均可读历史。干净前缀只与干净前缀互看并供视频前向动力学读取；
+        # 待生成动作只与待生成动作互看并读取未来视频，避免直接顺延旧在途动作。
         action_mask[:, :, :, history:video] = (~clean_action)[:, None, :, None]
-        action_mask[:, :, :, video:] = ((~clean_action[:, :, None]) | clean_action[:, None, :])[:, None]
+        action_mask[:, :, :, video:] = (clean_action[:, :, None] == clean_action[:, None, :])[:, None]
         return video_mask, action_mask
 
     def _video_attention(self, block, video_parts, video_mask, history, prefix_kv=None, active_rows=None, prefix_mask=None):
