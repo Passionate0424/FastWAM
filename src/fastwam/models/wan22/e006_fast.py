@@ -37,7 +37,7 @@ class E006Fast(nn.Module):
 
     def forward(self, wrist, proprio, base_action, reference, residual):
         dtype = self.stem[0].weight.dtype
-        image = wrist.to(dtype=dtype, memory_format=torch.channels_last).mul_(2 / 255).sub_(1)
+        image = wrist.to(dtype=dtype, memory_format=torch.channels_last) * (2 / 255) - 1
         image_feature = self.stem(image)
         if self.group != "D2":
             reference = torch.zeros_like(reference)

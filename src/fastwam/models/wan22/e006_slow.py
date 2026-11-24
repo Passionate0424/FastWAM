@@ -7,7 +7,6 @@ from fastwam.datasets.lerobot.e006_dataset import FUTURE_SLOTS
 from einops import rearrange
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
-from scipy.spatial.transform import Rotation
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
@@ -35,20 +34,55 @@ def load_slow(config_dir, checkpoint_path, group, *, text_encoder):
     return E006Slow(base, group)
 
 
+POS_STEP_GAIN = 0.01
+ROT_STEP_GAIN = 0.10
+
+
+def _axisangle_to_quat(rotvec):
+    angle = torch.linalg.norm(rotvec, dim=-1, keepdim=True)
+    half = 0.5 * angle
+    scale = torch.where(angle > 1e-8, torch.sin(half) / angle.clamp_min(1e-8), torch.full_like(angle, 0.5))
+    return torch.cat((rotvec * scale, torch.cos(half)), dim=-1)
+
+
+def _quat_mul(first, second):
+    x1, y1, z1, w1 = first.unbind(-1)
+    x2, y2, z2, w2 = second.unbind(-1)
+    return torch.stack((
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    ), dim=-1)
+
+
+def _quat_to_axisangle(quat):
+    quat = quat / torch.linalg.norm(quat, dim=-1, keepdim=True).clamp_min(1e-12)
+    w = quat[..., 3:4].clamp(-1.0, 1.0)
+    den = torch.sqrt((1.0 - w * w).clamp_min(0.0))
+    scale = torch.where(den > 1e-8, 2.0 * torch.acos(w) / den.clamp_min(1e-8), torch.zeros_like(den))
+    return quat[..., :3] * scale
+
+
 def advance_proprio(state, pending, steps):
-    """按 OSC_POSE 的世界坐标命令前推末端位姿。"""
-    state = state.numpy()
-    pending = pending.numpy()
-    active = np.arange(pending.shape[1])[None, :] < steps.numpy()[:, None]
-    delta = np.clip(pending[:, :, :6], -1, 1) * active[:, :, None]
-    updated = state.copy()
-    updated[:, :3] += delta[:, :, :3].sum(axis=1) * 0.05
-    orientation = Rotation.from_rotvec(state[:, 3:6].astype(np.float64))
-    for rotation in delta[:, :, 3:6].transpose(1, 0, 2):
-        orientation = Rotation.from_rotvec(rotation * 0.5) * orientation
-    updated[:, 3:6] = np.where(active.any(axis=1)[:, None], orientation.as_rotvec(), state[:, 3:6])
+    """按 OSC_POSE 自由空间标称步幅与连续四元数分支前推末端位姿。"""
+    if pending.shape[1] == 0:
+        return state.clone()
+    base = state.to(torch.float64)
+    pending = pending.to(device=base.device, dtype=torch.float64)
+    steps = steps.to(device=base.device)
+    horizon = pending.shape[1]
+    active = (torch.arange(horizon, device=base.device)[None, :] < steps[:, None]).to(torch.float64)
+    delta = pending[:, :, :6].clamp(-1.0, 1.0) * active.unsqueeze(-1)
+    updated = base.clone()
+    updated[:, :3] = base[:, :3] + delta[:, :, :3].sum(dim=1) * POS_STEP_GAIN
+    quat = _axisangle_to_quat(base[:, 3:6])
+    for step_idx in range(horizon):
+        quat = _quat_mul(_axisangle_to_quat(delta[:, step_idx, 3:6] * ROT_STEP_GAIN), quat)
+    has_active = active.any(dim=1, keepdim=True)
+    updated[:, 3:6] = torch.where(has_active, _quat_to_axisangle(quat), base[:, 3:6])
     # 夹爪指令给出开合方向，接触时的指距沿用当前测量值。
-    return torch.from_numpy(updated)
+    return updated.to(dtype=state.dtype)
 
 
 class LoRALinear(nn.Module):
@@ -186,11 +220,17 @@ class E006Slow(nn.Module):
             future = future[..., :future.shape[-1] // 2]
 
         size = len(history)
-        delays = torch.randint(4, (size,)) * 2 if self.committed else torch.zeros(size, dtype=torch.long)
-        proprio = batch["proprio"]
         if self.committed:
+            choices = torch.tensor((0, 2, 4, 6), dtype=torch.long)
+            head = min(4, size)
+            first = choices[torch.randperm(4)[:head]]
+            rest = choices[torch.arange(size - head) % 4][torch.randperm(size - head)]
+            delays = torch.cat((first, rest))
             predicted = advance_proprio(batch["proprio_raw"], batch["action_raw"], delays)
             proprio = state_normalizer.forward(predicted)
+        else:
+            delays = torch.zeros(size, dtype=torch.long)
+            proprio = batch["proprio"]
         context, context_mask = self.base._append_proprio_to_context(
             batch["context"].to(device, dtype=dtype, non_blocking=True),
             batch["context_mask"].to(device, non_blocking=True),
@@ -200,7 +240,7 @@ class E006Slow(nn.Module):
         video_sched, action_sched = self.base.train_video_scheduler, self.base.train_action_scheduler
         tv = torch.full((size,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
         ta = action_sched.sample_training_t(size, device, dtype)
-        ta[0] = action_sched.num_train_timesteps
+        ta[:min(4, size)] = action_sched.num_train_timesteps
         video_noise, action_noise = torch.randn_like(future), torch.randn_like(action)
         clean = torch.arange(action.shape[1], device=device)[None, :] < delays.to(device)[:, None]
         noisy_action = torch.where(clean[..., None], action, action_sched.add_noise(action, action_noise, ta))
