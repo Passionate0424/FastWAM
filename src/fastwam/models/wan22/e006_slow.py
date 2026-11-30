@@ -1,7 +1,6 @@
 import math
 from functools import partial
 
-import numpy as np
 import torch
 from fastwam.datasets.lerobot.e006_dataset import FUTURE_SLOTS
 from einops import rearrange
@@ -16,13 +15,15 @@ from .wan_video_dit import flash_attention, sinusoidal_embedding_1d
 GROUPS = {
     "A0": ((2, 1, 0), (0, 1, 2, 3, 4, 5, 6), False, False),
     "A1": ((2, 1, 0), (0, 1, 2, 3, 4, 5, 6), False, True),
-    "B1": ((2, 1, 0), (0, 1, 2, 3, 4, 5, 6), True, True),
 }
+
+DELAY_TA1000_POOL = (0, 2, 4, 6)
+DELAY_POOL = (0, 2, 4, 4, 4, 6, 6, 6)
 
 
 def load_slow(config_dir, checkpoint_path, group, *, text_encoder):
     if checkpoint_path.resolve() != (config_dir.parents[3] / "weights/libero-dynamic/fastwam_joint/original_single_frame/step_034720.pt").resolve():
-        raise ValueError("E006 的起点必须是官方原版单帧检查点 step_034720.pt。")
+        raise ValueError("E008 的起点必须是官方原版单帧检查点 step_034720.pt。")
     with initialize_config_dir(version_base="1.3", config_dir=str(config_dir)):
         cfg = compose(config_name="sim_libero", overrides=[
             "task=libero_joint_2cam224_1e-4", "model=fastwam_joint", "model.skip_dit_load_from_pretrain=true",
@@ -31,57 +32,6 @@ def load_slow(config_dir, checkpoint_path, group, *, text_encoder):
     base = instantiate(cfg.model, model_dtype=torch.bfloat16, device="cuda")
     base.load_checkpoint(str(checkpoint_path))
     return E006Slow(base, group)
-
-
-POS_STEP_GAIN = 0.01
-ROT_STEP_GAIN = 0.10
-
-
-def _axisangle_to_quat(rotvec):
-    angle = torch.linalg.norm(rotvec, dim=-1, keepdim=True)
-    half = 0.5 * angle
-    scale = torch.where(angle > 1e-8, torch.sin(half) / angle.clamp_min(1e-8), torch.full_like(angle, 0.5))
-    return torch.cat((rotvec * scale, torch.cos(half)), dim=-1)
-
-
-def _quat_mul(first, second):
-    x1, y1, z1, w1 = first.unbind(-1)
-    x2, y2, z2, w2 = second.unbind(-1)
-    return torch.stack((
-        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-    ), dim=-1)
-
-
-def _quat_to_axisangle(quat):
-    quat = quat / torch.linalg.norm(quat, dim=-1, keepdim=True).clamp_min(1e-12)
-    w = quat[..., 3:4].clamp(-1.0, 1.0)
-    den = torch.sqrt((1.0 - w * w).clamp_min(0.0))
-    scale = torch.where(den > 1e-8, 2.0 * torch.acos(w) / den.clamp_min(1e-8), torch.zeros_like(den))
-    return quat[..., :3] * scale
-
-
-def advance_proprio(state, pending, steps):
-    """按 OSC_POSE 自由空间标称步幅与连续四元数分支前推末端位姿。"""
-    if pending.shape[1] == 0:
-        return state.clone()
-    base = state.to(torch.float64)
-    pending = pending.to(device=base.device, dtype=torch.float64)
-    steps = steps.to(device=base.device)
-    horizon = pending.shape[1]
-    active = (torch.arange(horizon, device=base.device)[None, :] < steps[:, None]).to(torch.float64)
-    delta = pending[:, :, :6].clamp(-1.0, 1.0) * active.unsqueeze(-1)
-    updated = base.clone()
-    updated[:, :3] = base[:, :3] + delta[:, :, :3].sum(dim=1) * POS_STEP_GAIN
-    quat = _axisangle_to_quat(base[:, 3:6])
-    for step_idx in range(horizon):
-        quat = _quat_mul(_axisangle_to_quat(delta[:, step_idx, 3:6] * ROT_STEP_GAIN), quat)
-    has_active = active.any(dim=1, keepdim=True)
-    updated[:, 3:6] = torch.where(has_active, _quat_to_axisangle(quat), base[:, 3:6])
-    # 夹爪指令给出开合方向，接触时的指距沿用当前测量值。
-    return updated.to(dtype=state.dtype)
 
 
 class LoRALinear(nn.Module):
@@ -100,7 +50,7 @@ class LoRALinear(nn.Module):
 
 
 class E006Slow(nn.Module):
-    """按实验组分配三段历史、未来视频和在途动作的注意力。"""
+    """全画布双视角慢环：保持分块隔离掩码，将前 d 步在途动作经 cond_gate 单向注入视频 FDM。"""
 
     def __init__(self, base, group):
         super().__init__()
@@ -162,7 +112,7 @@ class E006Slow(nn.Module):
         video_mask[:history, history:] = False
         action_mask = torch.ones((batch, 1, horizon, video + horizon), dtype=torch.bool, device=clean_action.device)
         # 所有动作均可读历史。干净前缀只与干净前缀互看并供视频前向动力学读取；
-        # 待生成动作只与待生成动作互看并读取未来视频，避免直接顺延旧在途动作。
+        # 待生成动作只与待生成动作互看并读取未来视频，保持训练与推理掩码一致。
         action_mask[:, :, :, history:video] = (~clean_action)[:, None, :, None]
         action_mask[:, :, :, video:] = (clean_action[:, :, None] == clean_action[:, None, :])[:, None]
         return video_mask, action_mask
@@ -211,7 +161,22 @@ class E006Slow(nn.Module):
             vx, ax = checkpoint(layer, *inputs, use_reentrant=False) if self.training else layer(*inputs)
         return self.base.video_expert.post(vx[:, history_tokens:], embeddings, FUTURE_SLOTS, h, fw), self.base.action_expert.post(ax)
 
-    def forward(self, batch, state_normalizer):
+    @staticmethod
+    def sample_delays(size, committed):
+        if not committed:
+            return torch.zeros(size, dtype=torch.long)
+        ta_choices = torch.tensor(DELAY_TA1000_POOL, dtype=torch.long)
+        pool = torch.tensor(DELAY_POOL, dtype=torch.long)
+        head = min(len(ta_choices), size)
+        first = ta_choices[torch.randperm(len(ta_choices))[:head]]
+        rest_count = size - head
+        if rest_count <= 0:
+            return first
+        repeats = (rest_count + len(pool) - 1) // len(pool)
+        rest = pool.repeat(repeats)[torch.randperm(repeats * len(pool))[:rest_count]]
+        return torch.cat((first, rest))
+
+    def forward(self, batch, state_normalizer=None, *, zero_baseline=False):
         device, dtype = self.base.device, self.base.torch_dtype
         history = batch["history"].to(device, dtype=dtype, non_blocking=True)
         future = batch["future"].to(device, dtype=dtype, non_blocking=True)
@@ -220,17 +185,8 @@ class E006Slow(nn.Module):
             future = future[..., :future.shape[-1] // 2]
 
         size = len(history)
-        if self.committed:
-            choices = torch.tensor((0, 2, 4, 6), dtype=torch.long)
-            head = min(4, size)
-            first = choices[torch.randperm(4)[:head]]
-            rest = choices[torch.arange(size - head) % 4][torch.randperm(size - head)]
-            delays = torch.cat((first, rest))
-            predicted = advance_proprio(batch["proprio_raw"], batch["action_raw"], delays)
-            proprio = state_normalizer.forward(predicted)
-        else:
-            delays = torch.zeros(size, dtype=torch.long)
-            proprio = batch["proprio"]
+        delays = self.sample_delays(size, self.committed)
+        proprio = batch["proprio"]
         context, context_mask = self.base._append_proprio_to_context(
             batch["context"].to(device, dtype=dtype, non_blocking=True),
             batch["context_mask"].to(device, non_blocking=True),
@@ -243,13 +199,18 @@ class E006Slow(nn.Module):
         ta[:min(4, size)] = action_sched.num_train_timesteps
         video_noise, action_noise = torch.randn_like(future), torch.randn_like(action)
         clean = torch.arange(action.shape[1], device=device)[None, :] < delays.to(device)[:, None]
-        noisy_action = torch.where(clean[..., None], action, action_sched.add_noise(action, action_noise, ta))
-        video = self._video_inputs(history, video_noise, tv, context, context_mask)
-        encoded_action = self._action_inputs(noisy_action, torch.where(clean, 0, ta[:, None]), context, context_mask)
-        pred_video, pred_action = self._joint(video, encoded_action, clean)
-
-        video_error = (pred_video.float() - video_sched.training_target(future, video_noise, tv).float()).square().mean(dim=1)
-        action_error = (pred_action.float() - action_sched.training_target(action, action_noise, ta).float()).square().mean(dim=2)
+        video_target = video_sched.training_target(future, video_noise, tv).float()
+        action_target = action_sched.training_target(action, action_noise, ta).float()
+        if zero_baseline:
+            video_error = video_target.square().mean(dim=1)
+            action_error = action_target.square().mean(dim=2)
+        else:
+            noisy_action = torch.where(clean[..., None], action, action_sched.add_noise(action, action_noise, ta))
+            video = self._video_inputs(history, video_noise, tv, context, context_mask)
+            encoded_action = self._action_inputs(noisy_action, torch.where(clean, 0, ta[:, None]), context, context_mask)
+            pred_video, pred_action = self._joint(video, encoded_action, clean)
+            video_error = (pred_video.float() - video_target).square().mean(dim=1)
+            action_error = (pred_action.float() - action_target).square().mean(dim=2)
         action_mse = (action_error * ~clean).sum(dim=1) / (~clean).sum(dim=1)
         video_loss = self.base.loss_lambda_video * video_error.mean()
         action_loss = self.base.loss_lambda_action * action_mse.mean()
@@ -294,19 +255,18 @@ class E006Slow(nn.Module):
 
     @torch.inference_mode()
     def predict(self, history, prefix, proprio, context, context_mask, *, action_steps, seed=0):
-        """预测未来四个潜槽和十六步动作，缓存一次视频层的 K/V。"""
+        """预测未来四个潜槽和十六步动作，批内广播单样本初始噪声以保证在线与离线逐元素一致。"""
         device, dtype = self.base.device, self.base.torch_dtype
         prefix = prefix.to(device, dtype=dtype)
         if not self.committed and prefix.shape[1]:
             raise ValueError("A0 的预测不得接收动作前缀。")
         if action_steps not in (1, 4):
-            raise ValueError("E006 的动作推理只支持 1 步或 4 步。")
+            raise ValueError("E008 的动作推理只支持 1 步或 4 步。")
         batch, channels, _, height, width = history.shape
         width = width // 2 if self.main_only else width
         action_dim = self.base.action_expert.action_dim
-        shape = (batch, channels, FUTURE_SLOTS, height, width)
-        future = torch.randn(shape, generator=torch.Generator().manual_seed(seed)).to(device, dtype=dtype)
-        action = torch.randn((batch, 16, action_dim), generator=torch.Generator().manual_seed(seed)).to(device, dtype=dtype)
+        future = torch.randn((1, channels, FUTURE_SLOTS, height, width), generator=torch.Generator().manual_seed(seed)).expand(batch, -1, -1, -1, -1).clone().to(device, dtype=dtype)
+        action = torch.randn((1, 16, action_dim), generator=torch.Generator().manual_seed(seed)).expand(batch, -1, -1).clone().to(device, dtype=dtype)
         context, context_mask = self.base._append_proprio_to_context(context, context_mask, proprio)
         vs, acs = self.base.infer_video_scheduler, self.base.infer_action_scheduler
         video_time, video_delta = vs.build_inference_schedule(1, device, dtype)

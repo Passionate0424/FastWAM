@@ -32,21 +32,32 @@ class E006Dataset(Dataset):
         suites: tuple[str, ...] = SUITES,
         *,
         sample_stride: int = 1,
+        split: str = "all",
     ):
         if sample_stride not in (1, SLOT_STRIDE):
-            raise ValueError("E006 只支持逐帧训练或固定第 0 相位的离线闭环预测。")
+            raise ValueError("E008 只支持逐帧训练或固定第 0 相位的离线闭环预测。")
+        if split not in ("all", "train", "val"):
+            raise ValueError(f"不支持的数据集划分：{split}。")
         self.sample_stride = sample_stride
+        self.split = split
         self.phase_root = latent_root.parent / "latents_phases"
         self.history_offsets = torch.tensor(history_offsets)
         self.text_root = text_root
         self.episodes = []
+        self.episode_keys = set()
         self.ends = []
         num_samples = 0
         for suite in suites:
             suite_dir = dataset_root / suite
             info = json.loads((suite_dir / "meta/info.json").read_text())
-            for line in (suite_dir / "meta/episodes.jsonl").read_text().splitlines():
-                row = json.loads(line)
+            rows = [json.loads(line) for line in (suite_dir / "meta/episodes.jsonl").read_text().splitlines()]
+            rows.sort(key=lambda item: item["episode_index"])
+            val_positions = set(range(9, len(rows), 10))
+            for pos, row in enumerate(rows):
+                if split == "val" and pos not in val_positions:
+                    continue
+                if split == "train" and pos in val_positions:
+                    continue
                 episode = row["episode_index"]
                 length = row["length"]
                 windows = len(range(SLOT_STRIDE, length - ACTION_HORIZON, sample_stride))
@@ -62,6 +73,7 @@ class E006Dataset(Dataset):
                 if sample_stride == 1 and not phase_path.is_file():
                     raise FileNotFoundError(phase_path)
                 self.episodes.append((suite_dir / action_path, latent_path, length, row["tasks"][0]))
+                self.episode_keys.add((suite, episode))
                 num_samples += windows
                 self.ends.append(num_samples)
 
