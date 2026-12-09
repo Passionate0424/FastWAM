@@ -95,10 +95,13 @@ def flow_consistency_gate(
     u_ego: torch.Tensor,
     m_arm: torch.Tensor,
     sigma: float = 2.0,
+    rel_alpha: float = 0.5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """流场一致性自运动门控：g_exo = 1 - M_arm * exp(-||u_obs - u_ego||^2 / (2 * sigma^2))。"""
+    """相对尺度自适应流场一致性门控：高速臂区按自运动幅值放宽容差，静止区保持紧阈值防误吞小目标。"""
     diff_sq = (u_obs - u_ego).square().sum(dim=1, keepdim=True)
-    consistency = torch.exp(-diff_sq / (2.0 * sigma * sigma))
+    ego_mag = u_ego.norm(dim=1, keepdim=True)
+    sigma_eff = sigma + rel_alpha * ego_mag
+    consistency = torch.exp(-diff_sq / (2.0 * sigma_eff * sigma_eff))
     g_exo = 1.0 - m_arm * consistency
     return g_exo * u_obs, g_exo
 
@@ -109,21 +112,19 @@ def build_arm_pseudo_label(
     ds_curr: torch.Tensor,
     *,
     eps_s: float = 0.015,
-    quantile: float = 0.88,
     min_tau: float = 0.35,
     delta_u: float = 1.5,
+    rel_tol: float = 0.6,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """仅在机械臂运动帧按自适应高分位数 + 3x3 闭运算生成静态臂位伪标签。"""
+    """仅在机械臂运动帧按绝对自运动阈值 + 相对一致性 + 5x5 闭运算生成高召回静态臂位伪标签。"""
     with torch.no_grad():
         moving = ds_curr.norm(dim=-1) > eps_s
         ego_mag = u_ego.norm(dim=1, keepdim=True)
         obs_err = (u_obs - u_ego).norm(dim=1, keepdim=True)
-        flat = ego_mag.flatten(1)
-        tau = torch.quantile(flat, quantile, dim=1, keepdim=True).clamp_min(min_tau).view(-1, 1, 1, 1)
-        raw = ((ego_mag > tau) & (obs_err < delta_u)).float()
-        # 3x3 形态学闭运算（膨胀后腐蚀）补齐近端大臂低速空洞
-        dilated = F.max_pool2d(raw, kernel_size=3, stride=1, padding=1)
-        closed = -F.max_pool2d(-dilated, kernel_size=3, stride=1, padding=1)
+        raw = ((ego_mag > min_tau) & (obs_err < delta_u + rel_tol * ego_mag)).float()
+        # 5x5 形态学闭运算（膨胀后腐蚀）完整补齐近端大臂与随动阴影空洞
+        dilated = F.max_pool2d(raw, kernel_size=5, stride=1, padding=2)
+        closed = -F.max_pool2d(-dilated, kernel_size=5, stride=1, padding=2)
     return closed, moving
 
 
@@ -141,8 +142,9 @@ def pool_flow_to_14x14(flow_56: torch.Tensor, eps: float = 1e-3) -> torch.Tensor
     return (blocks * weights).sum(dim=-1)
 
 
-def dice_bce_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    bce = F.binary_cross_entropy_with_logits(logits, targets)
+def dice_bce_loss(logits: torch.Tensor, targets: torch.Tensor, pos_weight: float = 2.0) -> torch.Tensor:
+    pw = logits.new_tensor(pos_weight)
+    bce = F.binary_cross_entropy_with_logits(logits, targets, pos_weight=pw)
     probs = torch.sigmoid(logits)
     inter = (probs * targets).sum(dim=(1, 2, 3))
     denom = probs.sum(dim=(1, 2, 3)) + targets.sum(dim=(1, 2, 3)) + 1e-5
