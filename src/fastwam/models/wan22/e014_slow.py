@@ -51,13 +51,15 @@ class ExoTokenEncoder(nn.Module):
         self.mlp = nn.Sequential(
             nn.Linear(5, 256),
             nn.SiLU(),
-            nn.Linear(256, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+            nn.Linear(256, 256),
+            nn.LayerNorm(256),
+            nn.SiLU(),
         )
-        self.null_sink = nn.Parameter(torch.randn(1, 1, hidden_dim) * 0.02)
-        self.k_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.v_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.null_sink = nn.Parameter(torch.randn(1, 1, 256) * 0.02)
+        self.k_proj = nn.Linear(256, hidden_dim, bias=False)
+        self.v_proj = nn.Linear(256, hidden_dim, bias=False)
         self.k_norm = nn.LayerNorm(hidden_dim)
+        self.v_norm = nn.LayerNorm(hidden_dim)
 
     def forward(self, flow_14: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """flow_14: (B, 2, 14, 14) -> ek, ev: (B, 17, hidden_dim)。"""
@@ -80,9 +82,9 @@ class ExoTokenEncoder(nn.Module):
         feat = torch.stack((sel_ux, sel_uy, sel_x, sel_y, sel_m), dim=-1) * gate_w
         tokens = self.mlp(feat.to(dtype=dtype))
         sink = self.null_sink.to(dtype=dtype).expand(b, -1, -1)
-        all_tokens = torch.cat((tokens, sink), dim=1)  # (B, 17, hidden_dim)
+        all_tokens = torch.cat((tokens, sink), dim=1)  # (B, 17, 256)
         ek = self.k_norm(self.k_proj(all_tokens))
-        ev = self.v_proj(all_tokens)
+        ev = self.v_norm(self.v_proj(all_tokens))
         return ek, ev
 
 
