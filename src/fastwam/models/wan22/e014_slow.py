@@ -299,7 +299,15 @@ class E014Slow(E006Slow):
         return action, future
 
 
-def load_e014_slow(config_dir: Path, base_checkpoint: Path, init_a0_checkpoint: Path, e014_group: str, *, text_encoder: bool):
+def load_e014_slow(
+    config_dir: Path,
+    base_checkpoint: Path,
+    init_a0_checkpoint: Path,
+    e014_group: str,
+    *,
+    text_encoder: bool,
+    dataset_stats: Path | None = None,
+):
     if base_checkpoint.resolve() != (config_dir.parents[3] / "weights/libero-dynamic/fastwam_joint/original_single_frame/step_034720.pt").resolve():
         raise ValueError("E014 的基座权重必须是官方原版单帧检查点 step_034720.pt。")
     with initialize_config_dir(version_base="1.3", config_dir=str(config_dir)):
@@ -312,10 +320,19 @@ def load_e014_slow(config_dir: Path, base_checkpoint: Path, init_a0_checkpoint: 
     model = E014Slow(base, e014_group)
     if init_a0_checkpoint is not None:
         payload = torch.load(init_a0_checkpoint, map_location="cpu", weights_only=True, mmap=True)
+        a0_cfg = payload.get("config", {})
+        if a0_cfg.get("group") != "A0":
+            raise ValueError(f"起点检查点必须为 E8.A0，收到 group={a0_cfg.get('group')}。")
+        if dataset_stats is not None and Path(a0_cfg.get("dataset_stats", "")).resolve() != Path(dataset_stats).resolve():
+            raise ValueError(f"起点检查点统计量不一致：{a0_cfg.get('dataset_stats')} != {dataset_stats}")
         a0_state = payload["model"]
-        model_keys = set(model.state_dict().keys())
-        missing_in_model = set(a0_state.keys()) - model_keys
-        if missing_in_model:
-            raise ValueError(f"E8.A0 权重包含当前模型不存在的键：{sorted(missing_in_model)[:5]}")
+        expected_a0_keys = {
+            k for k, p in model.named_parameters()
+            if p.requires_grad and not k.startswith("exo_encoder.") and not k.endswith(".exo_gate")
+        }
+        if set(a0_state.keys()) != expected_a0_keys:
+            extra = sorted(set(a0_state.keys()) - expected_a0_keys)[:5]
+            missing = sorted(expected_a0_keys - set(a0_state.keys()))[:5]
+            raise ValueError(f"E8.A0 权重键集合不匹配：extra={extra}, missing={missing}")
         model.load_state_dict(a0_state, strict=False)
     return model
