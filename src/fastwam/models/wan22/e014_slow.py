@@ -27,6 +27,8 @@ E014_GROUPS = {
     "M1_Spatial": (True, False, "tv1000", True, True),
     "M0_Spatial_FM": (False, False, "full_fm", True, True),
     "M1_Spatial_FM": (True, False, "full_fm", True, True),
+    "M0_Spatial_Joint": (False, False, "tv1000", True, False),
+    "M1_Spatial_Joint": (True, False, "tv1000", True, False),
 }
 
 
