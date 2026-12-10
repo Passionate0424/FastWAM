@@ -59,14 +59,15 @@ class E014Dataset(E006Dataset):
         raw_14, exo_14 = self._load_flow14(episode_idx)
         max_idx = raw_14.shape[0] - 1
 
-        # 当前槽控制步 step 对应 flow 索引 step - 4
+        # 当前槽控制步 step 对应 flow 索引 step - 4（RAFT(step-4 -> step)，支撑在 step-4）
         curr_idx = min(max(step - SLOT_STRIDE, 0), max_idx)
-        # 未来 4 槽 (k = 1..4) 控制步为 step + 4*k，对应 flow 索引 step + 4*(k-1)
+        # 未来 4 槽 (k = 1..4) 控制步为 t_k = step + 4*k：
+        # exo_fut 取 t_k - 4（离开区，RAFT(t_k-4 -> t_k)），exo_fut_next 取 t_k（到达区，RAFT(t_k -> t_k+4)）
         fut_indices = [min(max(step + SLOT_STRIDE * (k - 1), 0), max_idx) for k in range(1, FUTURE_SLOTS + 1)]
-        fut_prev_indices = [min(max(step + SLOT_STRIDE * (k - 2), 0), max_idx) for k in range(1, FUTURE_SLOTS + 1)]
+        fut_next_indices = [min(max(step + SLOT_STRIDE * k, 0), max_idx) for k in range(1, FUTURE_SLOTS + 1)]
 
         item["exo_curr"] = exo_14[curr_idx]  # (2, 14, 14) fp16
         item["raw_curr"] = raw_14[curr_idx]  # (2, 14, 14) fp16
         item["exo_fut"] = exo_14[fut_indices]  # (4, 2, 14, 14) fp16
-        item["exo_fut_prev"] = exo_14[fut_prev_indices]  # (4, 2, 14, 14) fp16
+        item["exo_fut_next"] = exo_14[fut_next_indices]  # (4, 2, 14, 14) fp16
         return item

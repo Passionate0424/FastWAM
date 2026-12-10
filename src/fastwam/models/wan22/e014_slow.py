@@ -17,14 +17,16 @@ from fastwam.datasets.lerobot.e006_dataset import FUTURE_SLOTS
 from .e006_slow import E006Slow, LoRALinear
 from .wan_video_dit import flash_attention
 
-# group -> (use_exo, use_raw_flow, mix_fm2, spatial_exo, freeze_action)
+# group -> (use_exo, use_raw_flow, fm_mode, spatial_exo, freeze_action)
 E014_GROUPS = {
-    "M0_W": (False, False, False, False, False),
-    "M1_W": (True, False, False, False, False),
-    "M2_W": (True, True, False, False, False),
-    "M1_FM2": (True, False, True, False, False),
-    "M0_Spatial": (False, False, False, True, True),
-    "M1_Spatial": (True, False, False, True, True),
+    "M0_W": (False, False, "tv1000", False, False),
+    "M1_W": (True, False, "tv1000", False, False),
+    "M2_W": (True, True, "tv1000", False, False),
+    "M1_FM2": (True, False, "mix50", False, False),
+    "M0_Spatial": (False, False, "tv1000", True, True),
+    "M1_Spatial": (True, False, "tv1000", True, True),
+    "M0_Spatial_FM": (False, False, "full_fm", True, True),
+    "M1_Spatial_FM": (True, False, "full_fm", True, True),
 }
 
 
@@ -137,15 +139,15 @@ class SpatialExoEncoder(nn.Module):
 
 def compute_future_exo_weights(
     exo_fut: torch.Tensor,
-    exo_fut_prev: torch.Tensor,
+    exo_fut_next: torch.Tensor,
     tau: float = 0.35,
     boost: float = 10.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """计算未来槽真值外源加权图 W_{m+k} (B, 4, 14, 28) 及左半活跃区 ROI 掩码。"""
+    """计算未来槽真值外源加权图 W_{m+k} (B, 4, 14, 28) 及左半活跃区 ROI 掩码（并集覆盖离开区与到达区）。"""
     b, f = exo_fut.shape[:2]
-    mag_fut = exo_fut.float().norm(dim=2)  # (B, 4, 14, 14)
-    mag_prev = exo_fut_prev.float().norm(dim=2)
-    active = ((mag_fut > tau) | (mag_prev > tau)).float()
+    mag_depart = exo_fut.float().norm(dim=2)  # (B, 4, 14, 14) 支撑在 t_k - 4
+    mag_arrive = exo_fut_next.float().norm(dim=2)  # (B, 4, 14, 14) 支撑在 t_k
+    active = ((mag_depart > tau) | (mag_arrive > tau)).float()
     active[..., 13] = 0.0  # 屏蔽第 13 列拼接接缝
     dilated = F.max_pool2d(active.reshape(b * f, 1, 14, 14), kernel_size=3, stride=1, padding=1)
     dilated = dilated.reshape(b, f, 14, 14)
@@ -167,7 +169,8 @@ class E014Slow(E006Slow):
             raise ValueError(f"不支持的 E014 组别：{e014_group}")
         super().__init__(base, "A0")
         self.e014_group = e014_group
-        self.use_exo, self.use_raw_flow, self.mix_fm2, self.spatial_exo, self.freeze_action = E014_GROUPS[e014_group]
+        self.use_exo, self.use_raw_flow, self.fm_mode, self.spatial_exo, self.freeze_action = E014_GROUPS[e014_group]
+        self.mix_fm2 = self.fm_mode in ("mix50", "full_fm")
         self.prefill_layer = self._prefill_layer_exo
         self.action_layer = self._action_layer
 
@@ -187,6 +190,8 @@ class E014Slow(E006Slow):
     def apply_freeze_action(self):
         if self.freeze_action:
             self.base.action_expert.requires_grad_(False)
+            if self.base.proprio_encoder is not None:
+                self.base.proprio_encoder.requires_grad_(False)
 
     def _video_inputs_exo(self, history, future, time, context, context_mask, spatial_delta=None):
         video = self._video_inputs(history, future, time, context, context_mask)
@@ -272,8 +277,8 @@ class E014Slow(E006Slow):
         future = batch["future"].to(device, dtype=dtype, non_blocking=True)
         action = batch["action"].to(device, dtype=dtype, non_blocking=True)
         exo_fut = batch["exo_fut"].to(device, non_blocking=True)
-        exo_fut_prev = batch["exo_fut_prev"].to(device, non_blocking=True)
-        w_map, roi_mask = compute_future_exo_weights(exo_fut, exo_fut_prev)
+        exo_fut_next = batch["exo_fut_next"].to(device, non_blocking=True)
+        w_map, roi_mask = compute_future_exo_weights(exo_fut, exo_fut_next)
 
         size = len(history)
         context, context_mask = self.base._append_proprio_to_context(
@@ -283,7 +288,9 @@ class E014Slow(E006Slow):
         )
 
         video_sched, action_sched = self.base.train_video_scheduler, self.base.train_action_scheduler
-        if self.mix_fm2:
+        if self.fm_mode == "full_fm":
+            tv = video_sched.sample_training_t(size, device, dtype)
+        elif self.fm_mode == "mix50":
             tv_rand = video_sched.sample_training_t(size, device, dtype)
             half = size // 2
             tv = torch.cat((torch.full((half,), float(video_sched.num_train_timesteps), device=device, dtype=dtype), tv_rand[half:]))
@@ -299,11 +306,10 @@ class E014Slow(E006Slow):
         action_target = action_sched.training_target(action, action_noise, ta).float()
 
         if zero_baseline:
-            video_error = video_target.square().mean(dim=1)  # (B, 4, 14, 28)
+            err_v = -video_target  # (B, C, 4, 14, 28)
             action_error = action_target.square().mean(dim=2)
-            pred_future = video_noise.float()
         else:
-            noisy_video = video_sched.add_noise(future, video_noise, tv) if self.mix_fm2 else video_noise
+            noisy_video = video_sched.add_noise(future, video_noise, tv) if self.fm_mode != "tv1000" else video_noise
             exo_kv = None
             spatial_delta = None
             if self.use_exo:
@@ -322,14 +328,15 @@ class E014Slow(E006Slow):
                 encoded_action = self._action_inputs(noisy_action, ta[:, None].expand(-1, action.shape[1]), context, context_mask)
                 pred_video, pred_action = self._joint_exo(video, encoded_action, clean, exo_kv, detach_future_kv=detach_future_kv)
                 action_error = (pred_action.float() - action_target).square().mean(dim=2)
-            video_error = (pred_video.float() - video_target).square().mean(dim=1)
-            pred_future = video_noise.float() - pred_video.float()
+            err_v = pred_video.float() - video_target
 
+        video_error = err_v.square().mean(dim=1)  # (B, 4, 14, 28)
         roi_mse = video_error[roi_mask].mean() if roi_mask.any() else video_error.new_zeros(())
         if self.spatial_exo:
-            prev_pred = torch.cat((history[:, :, -1:].float(), pred_future[:, :, :-1]), dim=2)
-            prev_gt = torch.cat((history[:, :, -1:].float(), future[:, :, :-1].float()), dim=2)
-            diff_error = ((pred_future - prev_pred) - (future.float() - prev_gt)).square().mean(dim=1)
+            # 速度误差槽间差分：k=1 取 ||e_1||^2，k=2..4 取 ||e_k - e_{k-1}||^2；全 sigma 尺度不变
+            diff_first = err_v[:, :, 0:1].square().mean(dim=1)
+            diff_rest = (err_v[:, :, 1:] - err_v[:, :, :-1]).square().mean(dim=1)
+            diff_error = torch.cat((diff_first, diff_rest), dim=1)
             diff_roi_loss = diff_error[roi_mask].mean() if roi_mask.any() else diff_error.new_zeros(())
             weighted_video_mse = video_error.mean() + 2.0 * roi_mse + 1.0 * diff_roi_loss
         else:
