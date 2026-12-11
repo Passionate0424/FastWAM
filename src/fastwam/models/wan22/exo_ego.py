@@ -90,6 +90,24 @@ class EgoMotionNet(nn.Module):
         return torch.sigmoid(self.predict_arm_logits(s_curr, suite_id))
 
 
+class NoSuiteEgoMotionNet(nn.Module):
+    """根据本体状态和历史增量估计机械臂光流与当前掩码。"""
+
+    def __init__(self, state_dim: int = 8, out_hw: int = 56, out_channels: int = 2):
+        super().__init__()
+        self.vel_head = _ProprioToMap(3 * state_dim, out_channels, out_hw=out_hw)
+        self.arm_head = _ProprioToMap(state_dim, 1, out_hw=out_hw)
+
+    def predict_ego_flow(self, s_prev: torch.Tensor, ds_curr: torch.Tensor, ds_prev: torch.Tensor) -> torch.Tensor:
+        return self.vel_head(torch.cat((s_prev, ds_curr, ds_prev), dim=-1))
+
+    def predict_arm_logits(self, s_curr: torch.Tensor) -> torch.Tensor:
+        return self.arm_head(s_curr)
+
+    def predict_arm_mask(self, s_curr: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.predict_arm_logits(s_curr))
+
+
 def flow_consistency_gate(
     u_obs: torch.Tensor,
     u_ego: torch.Tensor,
