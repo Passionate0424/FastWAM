@@ -17,6 +17,17 @@ GROUPS = {
     "A1": ((2, 1, 0), (0, 1, 2, 3, 4, 5, 6), False, True),
 }
 
+E17_MASK_MODES = {
+    "A0": {"mode": "mask", "drop_slots": (), "layer_range": (0, 30)},
+    "A1": {"mode": "mask", "drop_slots": (3, 4, 5, 6), "layer_range": (0, 30)},
+    "A2": {"mode": "mask", "drop_slots": (4, 5, 6), "layer_range": (0, 30)},
+    "A3": {"mode": "mask", "drop_slots": (5, 6), "layer_range": (0, 30)},
+    "A4": {"mode": "mask", "drop_slots": (0, 1), "layer_range": (0, 30)},
+    "L_low": {"mode": "mask", "drop_slots": (3, 4, 5, 6), "layer_range": (0, 10)},
+    "L_mid": {"mode": "mask", "drop_slots": (3, 4, 5, 6), "layer_range": (10, 20)},
+    "L_high": {"mode": "mask", "drop_slots": (3, 4, 5, 6), "layer_range": (20, 30)},
+}
+
 DELAY_TA1000_POOL = (0, 2, 4, 6)
 DELAY_POOL = (0, 2, 4, 4, 4, 6, 6, 6)
 
@@ -254,7 +265,8 @@ class E006Slow(nn.Module):
         return self._post_block(block, parts, mixed, ac, am)
 
     @torch.inference_mode()
-    def predict(self, history, prefix, proprio, context, context_mask, *, action_steps, seed=0):
+    def predict(self, history, prefix, proprio, context, context_mask, *, action_steps, seed=0,
+                kv_intervention=None, return_future_kv=False):
         """预测未来四个潜槽和十六步动作，批内广播单样本初始噪声以保证在线与离线逐元素一致。"""
         device, dtype = self.base.device, self.base.torch_dtype
         prefix = prefix.to(device, dtype=dtype)
@@ -293,12 +305,61 @@ class E006Slow(nn.Module):
         predicted_velocity = self.base.video_expert.post(vx[:, history_length:], video[5], FUTURE_SLOTS, video[7], video[8])
         future = vs.step(predicted_velocity, video_delta[0], future)
 
+        num_layers = len(keys)
+        future_kv = None
+        if return_future_kv:
+            future_kv = [(k[:, history_length:].detach().clone(), v[:, history_length:].detach().clone())
+                         for k, v in zip(keys, values, strict=True)]
+
+        layer_action_masks = None
+        layer_keys = keys
+        layer_values = values
+        if kv_intervention is not None:
+            slot_len = history_length // 3
+            total_slots = 3 + FUTURE_SLOTS
+            if history_length != 3 * slot_len or video_length != total_slots * slot_len:
+                raise ValueError(f"E017 干预要求 {total_slots} 个等长时空槽，实测 history={history_length}, video={video_length}。")
+            mode = kv_intervention["mode"]
+            lo, hi = kv_intervention.get("layer_range", (0, num_layers))
+            if not (0 <= lo <= hi <= num_layers):
+                raise ValueError(f"无效的 layer_range: {(lo, hi)}")
+            if mode == "mask":
+                drop_slots = tuple(kv_intervention.get("drop_slots", ()))
+                if any(s < 0 or s >= total_slots for s in drop_slots):
+                    raise ValueError(f"drop_slots 越界: {drop_slots}")
+                masked = action_mask.clone()
+                for s in drop_slots:
+                    masked[:, :, :, s * slot_len:(s + 1) * slot_len] = False
+                masked = masked.contiguous()
+                layer_action_masks = [masked if lo <= idx < hi else action_mask for idx in range(num_layers)]
+            elif mode == "replace_future":
+                donor = kv_intervention["donor_future_kv"]
+                if len(donor) != num_layers:
+                    raise ValueError(f"donor_future_kv 层数不匹配: {len(donor)} vs {num_layers}")
+                fut_len = video_length - history_length
+                layer_keys, layer_values = [], []
+                for idx, (k, v) in enumerate(zip(keys, values, strict=True)):
+                    if lo <= idx < hi:
+                        dk, dv = donor[idx]
+                        if dk.shape != (batch, fut_len, k.shape[-1]) or dv.shape != (batch, fut_len, v.shape[-1]):
+                            raise ValueError(f"第 {idx} 层 donor 形状不匹配: {dk.shape} vs {(batch, fut_len, k.shape[-1])}")
+                        layer_keys.append(torch.cat((k[:, :history_length], dk.to(k.device, k.dtype)), dim=1).contiguous())
+                        layer_values.append(torch.cat((v[:, :history_length], dv.to(v.device, v.dtype)), dim=1).contiguous())
+                    else:
+                        layer_keys.append(k)
+                        layer_values.append(v)
+            else:
+                raise ValueError(f"未知的 kv_intervention 模式: {mode}")
+
         for time, delta in zip(action_times, action_deltas, strict=True):
             action[:, :prefix_len] = prefix
             action_inputs = self._action_inputs(action, torch.where(clean, 0, time), context, context_mask)
             ax, *fixed_action = action_inputs
-            for block, key, value in zip(self.base.action_expert.blocks, keys, values, strict=True):
-                ax = self.action_layer(block, (ax, *fixed_action), key, value, action_mask)
+            for idx, (block, key, value) in enumerate(zip(self.base.action_expert.blocks, layer_keys, layer_values, strict=True)):
+                mask = layer_action_masks[idx] if layer_action_masks is not None else action_mask
+                ax = self.action_layer(block, (ax, *fixed_action), key, value, mask)
             action = acs.step(self.base.action_expert.post(ax), delta, action)
         action[:, :prefix_len] = prefix
+        if return_future_kv:
+            return action, future, future_kv
         return action, future
