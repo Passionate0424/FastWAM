@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from .e006_dataset import ACTION_HORIZON, DYNAMIC_STATS, FUTURE_SLOTS, SLOT_STRIDE, SUITES, E006Dataset
+from .e006_dataset import DYNAMIC_STATS, FUTURE_SLOTS, SLOT_STRIDE, SUITES, E006Dataset
 
 
 class E014Dataset(E006Dataset):

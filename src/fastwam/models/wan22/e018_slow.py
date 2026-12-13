@@ -64,13 +64,17 @@ class E018Slow(E006Slow):
         return ckpt.get("config", {})
 
     def verify_frozen_unchanged(self) -> float:
-        """核验全部冻结回填键最大绝对变动为 0.0。"""
+        """核验全部冻结回填键有限且最大绝对变动严格为 0.0。"""
         if not self._frozen_snapshot:
             raise RuntimeError("尚未调用 load_e8a0_weights 初始化冻结快照。")
         param_map = dict(self.named_parameters())
         max_diff = 0.0
         for k, ref in self._frozen_snapshot.items():
-            diff = float((param_map[k].detach().cpu().float() - ref.float()).abs().max().item())
+            cur = param_map[k].detach().cpu().float()
+            ref_f = ref.float()
+            if not torch.isfinite(cur).all().item() or not torch.isfinite(ref_f).all().item():
+                raise RuntimeError(f"冻结参数包含非有限值：{k}")
+            diff = float((cur - ref_f).abs().max().item())
             if diff > max_diff:
                 max_diff = diff
         if max_diff != 0.0:
@@ -219,9 +223,12 @@ class E018Slow(E006Slow):
         w_diff_raw = torch.maximum(w_main[:, :-1], w_main[:, 1:])  # (B, 3, 14, 13)
         w_diff = w_diff_raw / w_diff_raw.mean(dim=(2, 3), keepdim=True).clamp_min(1e-6)
         per_pair_diff = (diff_sq * w_diff).sum(dim=(2, 3)) / w_diff.sum(dim=(2, 3)).clamp_min(1e-6)  # (B, 3)
-        diff_loss = self.diff_weight * per_pair_diff.mean()
+        diff_mse = per_pair_diff.mean()
+        diff_loss = self.diff_weight * diff_mse
 
-        exo_roi_mse = main_err[roi_mask].mean() if roi_mask.any() else main_err.new_zeros(())
+        roi_err_sum = main_err[roi_mask].sum() if roi_mask.any() else main_err.new_zeros(())
+        roi_err_count = roi_mask.sum().to(dtype=main_err.dtype)
+        exo_roi_mse = roi_err_sum / roi_err_count.clamp_min(1.0)
         action_mse = ((action_error * ~clean).sum(dim=1) / (~clean).sum(dim=1)).mean()
         video_loss = self.base.loss_lambda_video * (weighted_video_mse + diff_loss)
         action_loss = self.base.loss_lambda_action * action_mse
@@ -231,6 +238,9 @@ class E018Slow(E006Slow):
             "video_mse": sq_err.detach().mean(),
             "weighted_video_mse": weighted_video_mse.detach(),
             "exo_roi_video_loss": exo_roi_mse.detach(),
+            "roi_err_sum": roi_err_sum.detach(),
+            "roi_err_count": roi_err_count.detach(),
+            "diff_mse": diff_mse.detach(),
             "diff_loss": diff_loss.detach(),
             "action_mse": action_mse.detach(),
         }
@@ -244,19 +254,18 @@ def load_e018_slow(
     use_roi: bool = True,
     diff_weight: float = 0.5,
     text_encoder: bool = False,
-    load_vae: bool = False,
 ) -> tuple[E018Slow, dict]:
-    """加载官方底座 step_034720.pt -> 构 E018Slow -> 严格加载 E8.A0 权重与冻结快照。"""
-    with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
-        cfg = compose(config_name="base_config", overrides=[
+    """严格对齐 E006Slow(sim_libero, bfloat16, cuda) 加载官方底座 -> 构 E018Slow -> 加载 E8.A0 权重与冻结快照。"""
+    with initialize_config_dir(version_base="1.3", config_dir=str(config_dir)):
+        cfg = compose(config_name="sim_libero", overrides=[
+            "task=libero_joint_2cam224_1e-4",
             "model=fastwam_joint",
-            "model.model_cfg.load_pretrained_backbone=false",
-            f"model.model_cfg.load_pretrained_vae={'true' if load_vae else 'false'}",
-            f"model.model_cfg.load_pretrained_text_encoder={'true' if text_encoder else 'false'}",
-            "model.model_cfg.enable_gradient_checkpointing=false",
+            "model.skip_dit_load_from_pretrain=true",
+            "model.action_dit_pretrained_path=null",
+            f"model.load_text_encoder={str(text_encoder).lower()}",
         ])
-    base = instantiate(cfg.model)
+    base = instantiate(cfg.model, model_dtype=torch.bfloat16, device="cuda")
     base.load_checkpoint(str(base_checkpoint))
-    model = E018Slow(base, use_roi=use_roi, diff_weight=diff_weight)
+    model = E018Slow(base, use_roi=use_roi, diff_weight=diff_weight).to(base.device, dtype=base.torch_dtype)
     e8a0_cfg = model.load_e8a0_weights(e8a0_checkpoint)
-    return model.to(base.device, dtype=base.torch_dtype), e8a0_cfg
+    return model, e8a0_cfg
