@@ -26,6 +26,8 @@ E17_MASK_MODES = {
     "L_low": {"mode": "mask", "drop_slots": (3, 4, 5, 6), "layer_range": (0, 10)},
     "L_mid": {"mode": "mask", "drop_slots": (3, 4, 5, 6), "layer_range": (10, 20)},
     "L_high": {"mode": "mask", "drop_slots": (3, 4, 5, 6), "layer_range": (20, 30)},
+    "L_low_mid": {"mode": "mask", "drop_slots": (3, 4, 5, 6), "layer_range": (0, 20)},
+    "L_low_mid_A3": {"mode": "mask", "layer_drop_rules": ((0, 20, (3, 4, 5, 6)), (20, 30, (5, 6)))},
 }
 
 DELAY_TA1000_POOL = (0, 2, 4, 6)
@@ -324,14 +326,34 @@ class E006Slow(nn.Module):
             if not (0 <= lo <= hi <= num_layers):
                 raise ValueError(f"无效的 layer_range: {(lo, hi)}")
             if mode == "mask":
-                drop_slots = tuple(kv_intervention.get("drop_slots", ()))
-                if any(s < 0 or s >= total_slots for s in drop_slots):
-                    raise ValueError(f"drop_slots 越界: {drop_slots}")
-                masked = action_mask.clone()
-                for s in drop_slots:
-                    masked[:, :, :, s * slot_len:(s + 1) * slot_len] = False
-                masked = masked.contiguous()
-                layer_action_masks = [masked if lo <= idx < hi else action_mask for idx in range(num_layers)]
+                if "layer_drop_rules" in kv_intervention:
+                    if "drop_slots" in kv_intervention or "layer_range" in kv_intervention:
+                        raise ValueError("layer_drop_rules 不得与 drop_slots/layer_range 同时指定。")
+                    rules = kv_intervention["layer_drop_rules"]
+                    for r_lo, r_hi, r_slots in rules:
+                        if not (0 <= r_lo <= r_hi <= num_layers):
+                            raise ValueError(f"无效的 rule layer_range: {(r_lo, r_hi)}")
+                        if any(s < 0 or s >= total_slots for s in r_slots):
+                            raise ValueError(f"rule drop_slots 越界: {r_slots}")
+                    mask_cache = {frozenset(): action_mask}
+                    layer_action_masks = []
+                    for idx in range(num_layers):
+                        drop = frozenset(s for r_lo, r_hi, r_slots in rules if r_lo <= idx < r_hi for s in r_slots)
+                        if drop not in mask_cache:
+                            masked = action_mask.clone()
+                            for s in sorted(drop):
+                                masked[:, :, :, s * slot_len:(s + 1) * slot_len] = False
+                            mask_cache[drop] = masked.contiguous()
+                        layer_action_masks.append(mask_cache[drop])
+                else:
+                    drop_slots = tuple(kv_intervention.get("drop_slots", ()))
+                    if any(s < 0 or s >= total_slots for s in drop_slots):
+                        raise ValueError(f"drop_slots 越界: {drop_slots}")
+                    masked = action_mask.clone()
+                    for s in drop_slots:
+                        masked[:, :, :, s * slot_len:(s + 1) * slot_len] = False
+                    masked = masked.contiguous()
+                    layer_action_masks = [masked if lo <= idx < hi else action_mask for idx in range(num_layers)]
             elif mode == "replace_future":
                 donor = kv_intervention["donor_future_kv"]
                 if len(donor) != num_layers:
