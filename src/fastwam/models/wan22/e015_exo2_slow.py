@@ -89,7 +89,11 @@ class E15Exo2Slow(nn.Module):
             ax = self.action_layer(ab[i], self.action_adapters[i], (ax, *fixed_action), key, value, action_mask, motion)
         return vx, ax
 
-    def forward(self, batch, *, zero_baseline=False):
+    def forward(self, batch, *, zero_baseline=False, video_weight=0.0, video_only=False):
+        if video_only and not video_weight:
+            raise ValueError("单独检查视频梯度需要正的视频损失权重。")
+        if not 0.0 <= video_weight < float("inf") or (video_weight and not self.world):
+            raise ValueError("视频监督只适用于带视频适配器的 ExoWAL。")
         device, dtype = self.base.device, self.base.torch_dtype
         history, future, action, context = (
             batch[key].to(device, dtype=dtype, non_blocking=True)
@@ -102,6 +106,8 @@ class E15Exo2Slow(nn.Module):
         ta[:min(4, count)] = action_sched.num_train_timesteps
         video_noise, action_noise = torch.randn_like(future), torch.randn_like(action)
         target = action_sched.training_target(action, action_noise, ta).float()
+        if video_weight:
+            video_target = video_sched.training_target(future, video_noise, tv).float()
         if zero_baseline:
             error = target
         else:
@@ -134,7 +140,24 @@ class E15Exo2Slow(nn.Module):
             error = self.base.action_expert.post(ax).float() - target
         mse = error.square().mean(dim=2).mean(dim=1).mean()
         loss = self.base.loss_lambda_action * mse
-        return loss, {"action_loss": loss.detach(), "action_mse": mse.detach()}
+        metrics = {"action_loss": loss.detach(), "action_mse": mse.detach()}
+        if video_weight:
+            from fastwam.datasets.lerobot.e006_dataset import FUTURE_SLOTS
+
+            if zero_baseline:
+                video_error = -video_target
+            else:
+                prediction = self.base.video_expert.post(
+                    vx[:, history_len:], video[5], FUTURE_SLOTS, video[7], video[8],
+                )
+                if prediction.shape != video_target.shape:
+                    raise ValueError("视频预测与训练目标的形状不一致。")
+                video_error = prediction.float() - video_target
+            video_mse = video_error.square().mean()
+            video_loss = video_weight * video_mse
+            loss = video_loss if video_only else loss + video_loss
+            metrics.update(video_mse=video_mse.detach(), video_loss=video_loss.detach())
+        return loss, metrics
 
     def compile_inference(self):
         self.encode_motion = torch.compile(self._encode_motion, fullgraph=True, dynamic=False)
