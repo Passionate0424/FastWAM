@@ -1,4 +1,4 @@
-"""E014 阶段 2 数据集：在 E006Dataset 基础上按控制步 O(1) 对齐 14x14 FP16 外源/原始流场缓存。"""
+"""E014/E018 慢环数据集：按控制步 O(1) 对齐 14x14 FP16 外源/原始流场缓存，并显式返回尾部越界掩码。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from .e006_dataset import ACTION_HORIZON, DYNAMIC_STATS, FUTURE_SLOTS, SLOT_STRI
 
 
 class E014Dataset(E006Dataset):
-    """对齐预提流式潜槽与 14x14 FP16 光流缓存（覆盖全部 4 相位，严格零相位错位）。"""
+    """对齐预提流式潜槽与 14x14 FP16 光流缓存（覆盖全部 4 相位，严格零相位错位与尾部越界保护）。"""
 
     def __init__(
         self,
@@ -37,11 +37,10 @@ class E014Dataset(E006Dataset):
             split=split,
         )
         self.flow14_root = Path(flow14_root)
-        # 校验全部轨迹的 flow_14 缓存存在
         for _, latent_path, _, _ in self.episodes:
             fp = self.flow14_root / latent_path.parent.name / latent_path.name
             if not fp.is_file():
-                raise FileNotFoundError(f"缺少 E014 14x14 流场缓存：{fp}")
+                raise FileNotFoundError(f"缺少 14x14 流场缓存：{fp}")
 
     @lru_cache(maxsize=2000)
     def _load_flow14(self, episode_idx: int):
@@ -55,19 +54,21 @@ class E014Dataset(E006Dataset):
     def __getitem__(self, index: int):
         item = super().__getitem__(index)
         episode_idx = item["episode_index"]
-        step = item["control_step"]  # >= SLOT_STRIDE (4), <= T - ACTION_HORIZON - 1
+        step = item["control_step"]
         raw_14, exo_14 = self._load_flow14(episode_idx)
         max_idx = raw_14.shape[0] - 1
 
-        # 当前槽控制步 step 对应 flow 索引 step - 4（RAFT(step-4 -> step)，支撑在 step-4）
         curr_idx = min(max(step - SLOT_STRIDE, 0), max_idx)
-        # 未来 4 槽 (k = 1..4) 控制步为 t_k = step + 4*k：
-        # exo_fut 取 t_k - 4（离开区，RAFT(t_k-4 -> t_k)），exo_fut_next 取 t_k（到达区，RAFT(t_k -> t_k+4)）
-        fut_indices = [min(max(step + SLOT_STRIDE * (k - 1), 0), max_idx) for k in range(1, FUTURE_SLOTS + 1)]
-        fut_next_indices = [min(max(step + SLOT_STRIDE * k, 0), max_idx) for k in range(1, FUTURE_SLOTS + 1)]
+        raw_fut = [step + SLOT_STRIDE * (k - 1) for k in range(1, FUTURE_SLOTS + 1)]
+        raw_fut_next = [step + SLOT_STRIDE * k for k in range(1, FUTURE_SLOTS + 1)]
+        fut_indices = [min(max(idx, 0), max_idx) for idx in raw_fut]
+        fut_next_indices = [min(max(idx, 0), max_idx) for idx in raw_fut_next]
+        # 显式标记到达区光流是否真实落在轨迹范围内，防止第 4 槽尾部用截断历史流场冒充到达区
+        fut_next_valid = torch.tensor([0 <= idx <= max_idx for idx in raw_fut_next], dtype=torch.bool)
 
-        item["exo_curr"] = exo_14[curr_idx]  # (2, 14, 14) fp16
-        item["raw_curr"] = raw_14[curr_idx]  # (2, 14, 14) fp16
-        item["exo_fut"] = exo_14[fut_indices]  # (4, 2, 14, 14) fp16
-        item["exo_fut_next"] = exo_14[fut_next_indices]  # (4, 2, 14, 14) fp16
+        item["exo_curr"] = exo_14[curr_idx]
+        item["raw_curr"] = raw_14[curr_idx]
+        item["exo_fut"] = exo_14[fut_indices]
+        item["exo_fut_next"] = exo_14[fut_next_indices]
+        item["exo_fut_next_valid"] = fut_next_valid
         return item
