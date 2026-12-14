@@ -30,10 +30,13 @@ FROZEN_BACKFILL_PREFIXES = (
 class E018Slow(E006Slow):
     """E018 慢环：结构与推理路径与 E8.A0 完全同构，导出权重 100% 兼容 serve_e006.py。"""
 
-    def __init__(self, base, *, use_roi: bool = True, diff_weight: float = 0.5):
+    def __init__(self, base, *, use_roi: bool = True, diff_weight: float = 0.5, video_time_mode: str = "tv1000"):
         super().__init__(base, group="A0")
+        if video_time_mode not in ("tv1000", "mix50"):
+            raise ValueError(f"不支持的 video_time_mode：{video_time_mode}")
         self.use_roi = bool(use_roi)
         self.diff_weight = float(diff_weight)
+        self.video_time_mode = str(video_time_mode)
         # 记录 E006Slow 原生可训练键集合（serve_e006.py 强校验 allowed 集合）
         self.e006_allowed_keys = frozenset(
             name for name, param in self.named_parameters() if param.requires_grad
@@ -113,12 +116,16 @@ class E018Slow(E006Slow):
             tv = torch.full((size,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
             ta = torch.full((size,), float(action_sched.num_train_timesteps), device=device, dtype=dtype)
         else:
-            # mix50: 批内 50% 固定部署端点 tv=1000，另 50% 沿用调度器连续分布并批内随机打乱
-            n_end = size // 2
-            tv_end = torch.full((n_end,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
-            tv_cont = video_sched.sample_training_t(size - n_end, device, dtype)
-            perm = torch.randperm(size, device=device)
-            tv = torch.cat((tv_end, tv_cont), dim=0)[perm]
+            if self.video_time_mode == "tv1000":
+                # 100% 锁定部署端点 tv=1000（与 E006Slow 原生训练分布一致，彻底消除 tv<1000 真值加噪泄漏）
+                tv = torch.full((size,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
+            else:
+                # mix50: 批内 50% 固定部署端点 tv=1000，另 50% 沿用调度器连续分布并批内随机打乱
+                n_end = size // 2
+                tv_end = torch.full((n_end,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
+                tv_cont = video_sched.sample_training_t(size - n_end, device, dtype)
+                perm = torch.randperm(size, device=device)
+                tv = torch.cat((tv_end, tv_cont), dim=0)[perm]
             # 动作时间步严格沿用 E006Slow 采样并保持强制覆写比例为 4/16 = 25%（独立随机打乱防锚定批首及与 tv 绑定）
             ta_raw = action_sched.sample_training_t(size, device, dtype)
             ta_raw[:min(4, size)] = action_sched.num_train_timesteps
@@ -253,6 +260,7 @@ def load_e018_slow(
     *,
     use_roi: bool = True,
     diff_weight: float = 0.5,
+    video_time_mode: str = "tv1000",
     text_encoder: bool = False,
 ) -> tuple[E018Slow, dict]:
     """严格对齐 E006Slow(sim_libero, bfloat16, cuda) 加载官方底座 -> 构 E018Slow -> 加载 E8.A0 权重与冻结快照。"""
@@ -266,6 +274,6 @@ def load_e018_slow(
         ])
     base = instantiate(cfg.model, model_dtype=torch.bfloat16, device="cuda")
     base.load_checkpoint(str(base_checkpoint))
-    model = E018Slow(base, use_roi=use_roi, diff_weight=diff_weight).to(base.device, dtype=base.torch_dtype)
+    model = E018Slow(base, use_roi=use_roi, diff_weight=diff_weight, video_time_mode=video_time_mode).to(base.device, dtype=base.torch_dtype)
     e8a0_cfg = model.load_e8a0_weights(e8a0_checkpoint)
     return model, e8a0_cfg
