@@ -101,6 +101,10 @@ class E20Slow(E018Slow):
             ExoCrossAttention(self.base.action_expert.hidden_dim)
             for _ in range(len(self.base.action_expert.blocks))
         ).to(device=device, dtype=dtype)
+        if len(self.video_adapters) != 29 or len(self.action_adapters) != 30:
+            raise ValueError(
+                f"E020 主配置锁定 29 层视频适配器与 30 层动作适配器，实得 {len(self.video_adapters)}/{len(self.action_adapters)}"
+            )
         self.exo_param_names = frozenset(
             name for name, _ in self.named_parameters()
             if name.startswith(("exo_encoder.", "video_adapters.", "action_adapters."))
@@ -248,6 +252,12 @@ class E20Slow(E018Slow):
         main_err = sq_err[:, :, :, :13]
         wrist_err = sq_err[:, :, :, 15:]
         m_k, roi_mask = self._build_additive_roi_intensity(exo_fut, exo_fut_next, exo_fut_next_valid)
+        if "arm_fut_mask" not in batch:
+            raise KeyError("E020 前向必须提供与未来槽时间对齐的 arm_fut_mask。")
+        arm_mask = batch["arm_fut_mask"].to(device=main_err.device, dtype=torch.bool)
+        # 硬清零手臂区额外 ROI 权重，确保臂区额外权重严格 0.00%
+        m_k = m_k.masked_fill(arm_mask, 0.0)
+        roi_mask = roi_mask & (~arm_mask)
 
         # 附录 D 加法视频损失：L_uniform + alpha * L_exo_roi + beta * L_diff
         l_uniform = 0.5 * main_err.mean() + 0.5 * wrist_err.mean()
@@ -260,14 +270,9 @@ class E20Slow(E018Slow):
         exo_roi_mse = roi_err_sum / roi_err_count.clamp_min(1.0)
         bg_mask = ~roi_mask
         bg_main_mse = main_err[bg_mask].mean() if bg_mask.any() else main_err.new_zeros(())
-        arm_mask = batch.get("arm_fut_mask")
-        if arm_mask is not None:
-            arm_mask = arm_mask.to(device=main_err.device, dtype=torch.bool)
-            arm_mse = main_err[arm_mask].mean() if arm_mask.any() else main_err.new_zeros(())
-            arm_roi_weight_max = m_k[arm_mask].max() if arm_mask.any() else m_k.new_zeros(())
-        else:
-            arm_mse = main_err.new_zeros(())
-            arm_roi_weight_max = m_k.new_zeros(())
+        arm_mse = main_err[arm_mask].mean() if arm_mask.any() else main_err.new_zeros(())
+        arm_roi_weight_max = m_k[arm_mask].max() if arm_mask.any() else m_k.new_zeros(())
+        arm_mask_count = arm_mask.sum().to(dtype=main_err.dtype)
         action_mse = ((action_error * ~clean).sum(dim=1) / (~clean).sum(dim=1)).mean()
 
         term_uniform = self.base.loss_lambda_video * l_uniform
@@ -289,6 +294,7 @@ class E20Slow(E018Slow):
             "bg_main_mse": bg_main_mse.detach(),
             "arm_mse": arm_mse.detach(),
             "arm_roi_weight_max": arm_roi_weight_max.detach(),
+            "arm_mask_count": arm_mask_count.detach(),
             "exo_roi_video_loss": exo_roi_mse.detach(),
             "roi_err_sum": roi_err_sum.detach(),
             "roi_err_count": roi_err_count.detach(),

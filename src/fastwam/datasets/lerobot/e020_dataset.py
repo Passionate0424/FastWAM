@@ -116,10 +116,12 @@ class E020Dataset(E014Dataset):
         exo_in = self._load_input_flow14(item["episode_index"])
         step = int(item["control_step"])
         item["exo_hist"] = build_causal_3slot_exo(exo_in, step)
-        # 利用 flow_14 与 flow_14_arm_masked 在未来 4 槽主视角 w<13 的屏蔽差异构造手臂监控掩码
+        # 与 m_k 严格同时间支撑：到达前与有效到达后 (unmasked - masked) 差异并集构造手臂监控掩码
         max_idx = exo_in.shape[0] - 1
         fut_indices = [min(max(step + SLOT_STRIDE * (k - 1), 0), max_idx) for k in range(1, FUTURE_SLOTS + 1)]
-        unmasked_fut = exo_in[fut_indices][..., :13].float()
-        masked_fut = item["exo_fut"][..., :13].float()
-        item["arm_fut_mask"] = (unmasked_fut - masked_fut).abs().amax(dim=1) > 1e-3  # (4, 14, 13)
+        fut_next_indices = [min(max(step + SLOT_STRIDE * k, 0), max_idx) for k in range(1, FUTURE_SLOTS + 1)]
+        diff_prev = (exo_in[fut_indices][..., :13].float() - item["exo_fut"][..., :13].float()).abs().amax(dim=1) > 1e-3
+        diff_next = (exo_in[fut_next_indices][..., :13].float() - item["exo_fut_next"][..., :13].float()).abs().amax(dim=1) > 1e-3
+        valid_next = item["exo_fut_next_valid"][:, None, None]
+        item["arm_fut_mask"] = torch.where(valid_next, diff_prev | diff_next, diff_prev)  # (4, 14, 13)
         return item
