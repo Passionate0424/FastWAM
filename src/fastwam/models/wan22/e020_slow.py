@@ -270,9 +270,10 @@ class E20Slow(E018Slow):
         exo_roi_mse = roi_err_sum / roi_err_count.clamp_min(1.0)
         bg_mask = ~roi_mask
         bg_main_mse = main_err[bg_mask].mean() if bg_mask.any() else main_err.new_zeros(())
-        arm_mse = main_err[arm_mask].mean() if arm_mask.any() else main_err.new_zeros(())
-        arm_roi_weight_max = m_k[arm_mask].max() if arm_mask.any() else m_k.new_zeros(())
+        arm_err_sum = main_err[arm_mask].sum() if arm_mask.any() else main_err.new_zeros(())
         arm_mask_count = arm_mask.sum().to(dtype=main_err.dtype)
+        arm_mse = arm_err_sum / arm_mask_count.clamp_min(1.0)
+        arm_roi_weight_max = m_k[arm_mask].max() if arm_mask.any() else m_k.new_zeros(())
         action_mse = ((action_error * ~clean).sum(dim=1) / (~clean).sum(dim=1)).mean()
 
         term_uniform = self.base.loss_lambda_video * l_uniform
@@ -293,6 +294,7 @@ class E20Slow(E018Slow):
             "wrist_mse": wrist_err.detach().mean(),
             "bg_main_mse": bg_main_mse.detach(),
             "arm_mse": arm_mse.detach(),
+            "arm_err_sum": arm_err_sum.detach(),
             "arm_roi_weight_max": arm_roi_weight_max.detach(),
             "arm_mask_count": arm_mask_count.detach(),
             "exo_roi_video_loss": exo_roi_mse.detach(),
