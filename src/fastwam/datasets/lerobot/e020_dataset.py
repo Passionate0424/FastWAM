@@ -92,6 +92,8 @@ class E020Dataset(E014Dataset):
             split=split,
         )
         self.flow14_input_root = Path(flow14_input_root)
+        if self.flow14_input_root.resolve(strict=True) == self.flow14_root.resolve(strict=True):
+            raise ValueError("因果输入流 flow14_input_root 与未来臂屏蔽损失流 flow14_loss_root 不得指向同一目录。")
         for _, latent_path, _, _ in self.episodes:
             fp = self.flow14_input_root / latent_path.parent.name / latent_path.name
             if not fp.is_file():
@@ -112,5 +114,12 @@ class E020Dataset(E014Dataset):
     def __getitem__(self, index: int) -> dict:
         item = super().__getitem__(index)
         exo_in = self._load_input_flow14(item["episode_index"])
-        item["exo_hist"] = build_causal_3slot_exo(exo_in, int(item["control_step"]))
+        step = int(item["control_step"])
+        item["exo_hist"] = build_causal_3slot_exo(exo_in, step)
+        # 利用 flow_14 与 flow_14_arm_masked 在未来 4 槽主视角 w<13 的屏蔽差异构造手臂监控掩码
+        max_idx = exo_in.shape[0] - 1
+        fut_indices = [min(max(step + SLOT_STRIDE * (k - 1), 0), max_idx) for k in range(1, FUTURE_SLOTS + 1)]
+        unmasked_fut = exo_in[fut_indices][..., :13].float()
+        masked_fut = item["exo_fut"][..., :13].float()
+        item["arm_fut_mask"] = (unmasked_fut - masked_fut).abs().amax(dim=1) > 1e-3  # (4, 14, 13)
         return item

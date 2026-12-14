@@ -85,6 +85,11 @@ class E20Slow(E018Slow):
         if video_time_mode != "tv1000":
             raise ValueError(f"E020 锁定 tv1000 端点训练，不支持：{video_time_mode}")
         super().__init__(base, use_roi=True, diff_weight=diff_weight, video_time_mode=video_time_mode)
+        if float(self.base.loss_lambda_video) != 1.0 or float(self.base.loss_lambda_action) != 1.0:
+            raise ValueError(
+                f"E020 锁定 loss_lambda_video=1.0, loss_lambda_action=1.0，实得 "
+                f"{self.base.loss_lambda_video}, {self.base.loss_lambda_action}"
+            )
         self.roi_alpha = float(roi_alpha)
         device, dtype = self.base.device, self.base.torch_dtype
         self.exo_encoder = ExoMultiFrameEncoder().to(device=device, dtype=dtype)
@@ -101,7 +106,9 @@ class E20Slow(E018Slow):
             if name.startswith(("exo_encoder.", "video_adapters.", "action_adapters."))
         )
         self.e020_export_keys = frozenset(set(self.e006_allowed_keys) | set(self.exo_param_names))
-        self.encode_motion = self.exo_encoder.forward
+
+    def encode_motion(self, exo_hist: torch.Tensor) -> torch.Tensor:
+        return self.exo_encoder(exo_hist)
 
     def export_e020_state_dict(self, master_params: dict[str, torch.Tensor] | None = None) -> dict[str, torch.Tensor]:
         """导出完整 E020 权重（含 E006Slow 原生键回填冻结项 + 外源编码器与 29/30 层适配器）。"""
@@ -253,6 +260,14 @@ class E20Slow(E018Slow):
         exo_roi_mse = roi_err_sum / roi_err_count.clamp_min(1.0)
         bg_mask = ~roi_mask
         bg_main_mse = main_err[bg_mask].mean() if bg_mask.any() else main_err.new_zeros(())
+        arm_mask = batch.get("arm_fut_mask")
+        if arm_mask is not None:
+            arm_mask = arm_mask.to(device=main_err.device, dtype=torch.bool)
+            arm_mse = main_err[arm_mask].mean() if arm_mask.any() else main_err.new_zeros(())
+            arm_roi_weight_max = m_k[arm_mask].max() if arm_mask.any() else m_k.new_zeros(())
+        else:
+            arm_mse = main_err.new_zeros(())
+            arm_roi_weight_max = m_k.new_zeros(())
         action_mse = ((action_error * ~clean).sum(dim=1) / (~clean).sum(dim=1)).mean()
 
         term_uniform = self.base.loss_lambda_video * l_uniform
@@ -264,13 +279,16 @@ class E20Slow(E018Slow):
         metrics = {
             "video_loss": video_loss.detach(),
             "action_loss": term_action.detach(),
-            "video_mse": sq_err.detach().mean(),
+            "video_mse": l_uniform.detach(),
+            "full_canvas_mse": sq_err.detach().mean(),
             "l_uniform": l_uniform.detach(),
             "l_exo_roi": l_exo_roi.detach(),
             "l_diff": l_diff.detach(),
             "main_mse": main_err.detach().mean(),
             "wrist_mse": wrist_err.detach().mean(),
             "bg_main_mse": bg_main_mse.detach(),
+            "arm_mse": arm_mse.detach(),
+            "arm_roi_weight_max": arm_roi_weight_max.detach(),
             "exo_roi_video_loss": exo_roi_mse.detach(),
             "roi_err_sum": roi_err_sum.detach(),
             "roi_err_count": roi_err_count.detach(),
@@ -297,6 +315,8 @@ class E20Slow(E018Slow):
         action_steps: int,
         exo_hist: torch.Tensor,
         seed: int = 0,
+        return_future_kv: bool = False,
+        bypass_exo: bool = False,
     ):
         device, dtype = self.base.device, self.base.torch_dtype
         prefix = prefix.to(device, dtype=dtype)
@@ -323,7 +343,7 @@ class E20Slow(E018Slow):
         video_time, video_delta = vs.build_inference_schedule(1, device, dtype)
         action_times, action_deltas = acs.build_inference_schedule(action_steps, device, dtype)
 
-        motion = self.encode_motion(exo_hist.to(device=device))
+        motion = None if bypass_exo else self.encode_motion(exo_hist.to(device=device))
         video = self._video_inputs(history, future, video_time.expand(batch), context, context_mask)
         vx, *fixed_video = video[:5]
         video_length, history_length = vx.shape[1], video[6]
@@ -336,7 +356,7 @@ class E20Slow(E018Slow):
         n_v = len(self.video_adapters)
         for i, (vb, ab) in enumerate(zip(self.base.video_expert.blocks, self.base.action_expert.blocks, strict=True)):
             vx, _, key, value = self.prefill_layer(vb, ab, (vx, *fixed_video), None, prefill_masks, history_length)
-            if i < n_v:
+            if (not bypass_exo) and i < n_v:
                 vx = torch.cat((vx[:, :history_length], self.video_adapters[i](vx[:, history_length:], motion)), dim=1)
             keys.append(key)
             values.append(value)
@@ -347,8 +367,14 @@ class E20Slow(E018Slow):
             ax, *fixed_action = self._action_inputs(action, t_step.expand(batch, 16), context, context_mask)
             for i, ab in enumerate(self.base.action_expert.blocks):
                 ax = self.action_layer(ab, (ax, *fixed_action), keys[i], values[i], action_mask)
-                ax = self.action_adapters[i](ax, motion)
+                if not bypass_exo:
+                    ax = self.action_adapters[i](ax, motion)
             action = acs.step(self.base.action_expert.post(ax), delta, action)
+        if return_future_kv:
+            # 返回高层(20..29)未来槽 K/V 供方向反转诊断
+            fut_k = torch.stack([k[:, history_length:].float() for k in keys[20:]], dim=0)
+            fut_v = torch.stack([v[:, history_length:].float() for v in values[20:]], dim=0)
+            return action, future, fut_k, fut_v
         return action, future
 
 
@@ -362,6 +388,9 @@ def load_e20_slow(
     diff_weight: float = 0.5,
     text_encoder: bool = False,
 ) -> E20Slow:
+    stats_resolved = Path(stats_path).resolve(strict=True)
+    if not stats_resolved.is_file():
+        raise FileNotFoundError(f"缺少动态统计量文件：{stats_resolved}")
     with initialize_config_dir(version_base="1.3", config_dir=str(config_root)):
         cfg = compose(config_name="sim_libero", overrides=[
             "task=libero_joint_2cam224_1e-4",
