@@ -1,7 +1,7 @@
 """E018 慢环模型：沿用 E8.A0 原生全 30 层 LoRA + modulation + action_expert，零推理延迟增量。
 
 训练目标：
-- 视频采用 mix50（50% 部署端点 tv=1000 + 50% 连续流匹配时间步，严格同步 add_noise）
+- 视频默认采用 tv1000（100% 锁定单步部署端点，消除真值加噪泄漏，保留 mix50 兼容对照开关）
 - 全 4 未来槽（0-800 ms）均等守恒权重，拼缝列 13/14 置零，每槽主/腕 50%:50% 守恒
 - 主视角 w<13 采用臂屏蔽 flow_14 连续 ROI（含尾部 exo_fut_next_valid 保护）与槽内均值 1.0 归一化
 - 全 4 槽 3 对相邻槽间差分均值（0.5 * mean_{k=0..2}），空间权重取相邻两槽并集并独立归一化
@@ -116,16 +116,16 @@ class E018Slow(E006Slow):
             tv = torch.full((size,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
             ta = torch.full((size,), float(action_sched.num_train_timesteps), device=device, dtype=dtype)
         else:
+            # 保持与 mix50 完全相同的 RNG 消耗顺序，使同 seed 下 tv1000 与 mix50 的 ta 与两路噪声逐元素一致
+            n_end = size // 2
+            tv_end = torch.full((n_end,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
+            tv_cont = video_sched.sample_training_t(size - n_end, device, dtype)
+            perm = torch.randperm(size, device=device)
+            tv_mix50 = torch.cat((tv_end, tv_cont), dim=0)[perm]
             if self.video_time_mode == "tv1000":
-                # 100% 锁定部署端点 tv=1000（与 E006Slow 原生训练分布一致，彻底消除 tv<1000 真值加噪泄漏）
                 tv = torch.full((size,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
             else:
-                # mix50: 批内 50% 固定部署端点 tv=1000，另 50% 沿用调度器连续分布并批内随机打乱
-                n_end = size // 2
-                tv_end = torch.full((n_end,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
-                tv_cont = video_sched.sample_training_t(size - n_end, device, dtype)
-                perm = torch.randperm(size, device=device)
-                tv = torch.cat((tv_end, tv_cont), dim=0)[perm]
+                tv = tv_mix50
             # 动作时间步严格沿用 E006Slow 采样并保持强制覆写比例为 4/16 = 25%（独立随机打乱防锚定批首及与 tv 绑定）
             ta_raw = action_sched.sample_training_t(size, device, dtype)
             ta_raw[:min(4, size)] = action_sched.num_train_timesteps
@@ -205,7 +205,12 @@ class E018Slow(E006Slow):
             vel_err = -video_target
             action_error = action_target.square().mean(dim=2)
         else:
-            noisy_video = video_sched.add_noise(future, video_noise, tv).to(dtype=dtype)
+            is_v_endpoint = (tv >= float(video_sched.num_train_timesteps) - 1e-3)[:, None, None, None, None]
+            noisy_video = torch.where(
+                is_v_endpoint,
+                video_noise,
+                video_sched.add_noise(future, video_noise, tv).to(dtype=dtype),
+            )
             noisy_action = torch.where(clean[..., None], action, action_sched.add_noise(action, action_noise, ta))
             video = self._video_inputs(history, noisy_video, tv, context, context_mask)
             encoded_action = self._action_inputs(noisy_action, torch.where(clean, 0, ta[:, None]), context, context_mask)
