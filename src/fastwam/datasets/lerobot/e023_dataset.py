@@ -280,6 +280,21 @@ def pool_task_roi_to_14x13(masks_56: np.ndarray, step: int) -> torch.Tensor:
     return pooled[:, :, :13].clamp(0.0, 1.0)
 
 
+def pool_task_roi_to_14x13_cold(masks_56: np.ndarray) -> torch.Tensor:
+    """将 t=0 冷启动样本未来 4 槽（帧 0..15）的任务目标掩码汇聚至 (4, 14, 13)。"""
+    if masks_56.ndim != 4 or masks_56.shape[2:] != (56, 56):
+        raise ValueError(f"masks_56 形状应为 (T, N_obj, 56, 56)，实得 {masks_56.shape}")
+    if masks_56.shape[0] < ACTION_HORIZON:
+        raise IndexError(f"masks_56 长度 {masks_56.shape[0]} < {ACTION_HORIZON}")
+    slots = [
+        masks_56[SLOT_STRIDE * j:SLOT_STRIDE * (j + 1)].max(axis=(0, 1))
+        for j in range(FUTURE_SLOTS)
+    ]
+    arr = np.stack(slots, axis=0).astype(np.float32) / 255.0
+    pooled = F.avg_pool2d(torch.from_numpy(arr).unsqueeze(1), kernel_size=4, stride=4).squeeze(1)
+    return pooled[:, :, :13].clamp(0.0, 1.0)
+
+
 class E023SlowDataset(Dataset):
     """E023 慢环训练/验证数据集：严格按 split_v1 JSONL 真实路径读取，保留全部样本与原有权重。"""
 
@@ -298,6 +313,7 @@ class E023SlowDataset(Dataset):
         require_flow_provenance: bool = False,
         expected_f1_checkpoint: Path | None = None,
         expected_f1_status: str = F1_STATUS_ORIGINAL_E022,
+        coldstart_dir: Path | None = None,
     ):
         if sample_stride not in (1, SLOT_STRIDE):
             raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
@@ -312,6 +328,7 @@ class E023SlowDataset(Dataset):
         self.require_flow_provenance = bool(require_flow_provenance)
         self.expected_f1_checkpoint = Path(expected_f1_checkpoint).resolve() if expected_f1_checkpoint is not None else None
         self.expected_f1_status = str(expected_f1_status)
+        self.coldstart_dir = Path(coldstart_dir).resolve(strict=True) if coldstart_dir is not None else None
 
         self.episodes, self.split_audit = load_split_v1_rows(
             self.train_jsonl,
@@ -320,6 +337,13 @@ class E023SlowDataset(Dataset):
             suites=suites,
             bodypos_fix_roi_dir=bodypos_fix_roi_dir,
         )
+        if self.coldstart_dir is not None:
+            missing_cs = [
+                e["item_id"] for e in self.episodes
+                if not (self.coldstart_dir / e["suite"] / f"{e['item_id']}.pt").is_file()
+            ]
+            if missing_cs:
+                raise FileNotFoundError(f"coldstart_dir 缺少 {len(missing_cs)} 条 {split} 缓存：{missing_cs[:5]}")
         if self.require_flow_provenance:
             for e in self.episodes:
                 obj = torch.load(e["fl14"], map_location="cpu", weights_only=True)
@@ -435,6 +459,61 @@ class E023SlowDataset(Dataset):
         encoded = torch.load(path, map_location="cpu", weights_only=True)
         mask = encoded["mask"].bool()
         return encoded["context"].masked_fill(~mask.unsqueeze(1), 0), torch.ones_like(mask)
+
+    @lru_cache(maxsize=256)
+    def _load_coldstart(self, episode_idx: int) -> dict[str, Any]:
+        if self.coldstart_dir is None:
+            raise RuntimeError("未配置 coldstart_dir，无法读取 t=0 冷启动缓存。")
+        e = self.episodes[episode_idx]
+        p = self.coldstart_dir / e["suite"] / f"{e['item_id']}.pt"
+        obj = torch.load(p, map_location="cpu", weights_only=True)
+        if obj.get("item_id") != e["item_id"] or obj.get("suite") != e["suite"] or obj.get("split") != self.split:
+            raise ValueError(f"{p} 元信息与清单不符：{obj.get('item_id')}/{obj.get('suite')}/{obj.get('split')}")
+        slot = obj["slot_cold"]
+        fut = obj["fut_cold"]
+        pr = obj["proprio_init"]
+        act = obj["actions_0_15"]
+        if slot.shape != (48, 14, 28) or fut.shape != (FUTURE_SLOTS, 48, 14, 28):
+            raise ValueError(f"{p} 潜槽形状异常：{slot.shape}, {fut.shape}")
+        if pr.shape != (8,) or act.shape != (ACTION_HORIZON, 7):
+            raise ValueError(f"{p} 本体或动作形状异常：{pr.shape}, {act.shape}")
+        if not torch.isfinite(slot).all() or not torch.isfinite(fut).all() or not torch.isfinite(pr).all() or not torch.isfinite(act).all():
+            raise ValueError(f"{p} 存在非有限值。")
+        uniq_g = torch.unique(act[:, 6])
+        if not torch.isin(uniq_g, torch.tensor([0.0, 1.0], dtype=act.dtype)).all():
+            raise ValueError(f"{p} actions_0_15 夹爪取值非法（期望 0/1）：{uniq_g}")
+        return obj
+
+    def get_coldstart_item(self, episode_idx: int) -> dict[str, Any]:
+        """构造与 eval_orig 首拍完全对齐的 t=0 冷启动样本（[slot_cold]*3、gq~0.02、exo_hist=0、actions[0:16]）。"""
+        npz = self._load_npz(episode_idx)
+        cs = self._load_coldstart(episode_idx)
+        history = cs["slot_cold"].unsqueeze(1).expand(48, len(self.history_offsets), 14, 28).contiguous()
+        future = cs["fut_cold"].transpose(0, 1).contiguous()
+        raw_action = cs["actions_0_15"]
+        action_norm = self.action_normalizer.forward(raw_action).clamp(-1.0, 1.0)
+        proprio_raw = cs["proprio_init"]
+        proprio_norm = self.state_normalizer.forward(proprio_raw)
+        zeros_hist = torch.zeros((3, 2, 14, 14), dtype=torch.float16)
+        zeros_fut = torch.zeros((FUTURE_SLOTS, 2, 14, 14), dtype=torch.float16)
+        context, context_mask = self._load_context(npz["language"])
+        return {
+            "history": history,
+            "future": future,
+            "action": action_norm,
+            "action_raw": raw_action,
+            "proprio": proprio_norm,
+            "proprio_raw": proprio_raw,
+            "context": context,
+            "context_mask": context_mask,
+            "exo_hist": zeros_hist,
+            "exo_fut": zeros_fut,
+            "exo_fut_next": zeros_fut.clone(),
+            "exo_fut_next_valid": torch.zeros(FUTURE_SLOTS, dtype=torch.bool),
+            "task_roi_fut": pool_task_roi_to_14x13_cold(npz["masks"]),
+            "episode_index": episode_idx,
+            "control_step": 0,
+        }
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         episode_idx = bisect_right(self.ends, index)
