@@ -1,10 +1,19 @@
-"""E023 慢环数据集：统一索引三处 E023 导出目录，对齐四相位潜槽、新 F1 因果 3 槽流、动作后下一动作与未来任务 ROI。"""
+"""E023 慢环数据集：按 sync_obs/split_v1/{train,val}.jsonl 逐行真实路径读取。
+
+对齐内容：
+- 四相位 StreamingWanVAE 潜槽（latents_path + latents_phases_path）
+- E022 真值新 F1（仅验证版，待修复）因果 3 槽外源流（flow_14_path）
+- 动作后观测对应下一动作（roi_path 中的 proprio[t] 与 next_actions[t:t+16]，夹爪 {0,1}）
+- 未来任务目标实例掩码（roi_path 中的 masks，仅作未来视频损失监督权重，绝不进入部署输入）
+- 保留全部 679/86 样本与原有权重（含 sync90 6 个重复簇），硬断言来源组/基础条件零泄漏与 55 份 bodypos_fix/roi 路径一致。
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
 from bisect import bisect_right
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -20,205 +29,236 @@ from .robot_video_dataset import DEFAULT_PROMPT
 from .utils.normalizer import LinearNormalizer, load_dataset_stats_from_json
 
 DEFAULT_E023_RUN_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E023-forward-dynamic-collection"
+DEFAULT_SPLIT_V1_DIR = DEFAULT_E023_RUN_ROOT / "sync_obs/split_v1"
+DEFAULT_TRAIN_JSONL = DEFAULT_SPLIT_V1_DIR / "train.jsonl"
+DEFAULT_VAL_JSONL = DEFAULT_SPLIT_V1_DIR / "val.jsonl"
+BODYPOS_FIX_ROI_DIR = DEFAULT_E023_RUN_ROOT / "sync_obs/bodypos_fix/roi"
 DEFAULT_TEXT_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E006-asymmetric-dual-loop/E6.0/text-cache"
+
+REQUIRED_ROW_KEYS = (
+    "item_id",
+    "suite",
+    "steps",
+    "windows",
+    "subset",
+    "split",
+    "source_group",
+    "roi_fixed_body_pos",
+    "duplicate_cluster_id",
+    "duplicate_cluster_size",
+    "hdf5_path",
+    "roi_path",
+    "latents_path",
+    "latents_phases_path",
+    "flow_14_path",
+)
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    resolved = Path(path).resolve(strict=True)
+    rows = [json.loads(line) for line in resolved.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not rows:
+        raise ValueError(f"清单为空：{resolved}")
+    return rows
 
 
-def build_e023_entries(
-    e023_root: Path = DEFAULT_E023_RUN_ROOT,
-    *,
-    suites: tuple[str, ...] = SUITES,
-) -> list[dict[str, Any]]:
-    """汇总 E023 官方训练相位严格成功轨迹（preview597 / sync90 / new78）的统一绝对路径索引。"""
-    root = Path(e023_root)
-    m1 = _read_jsonl(root / "slow_data/batch01/manifest.jsonl")
-    m90 = _read_jsonl(root / "sync_obs/audit90/manifest.jsonl")
-    m78 = _read_jsonl(root / "sync_obs/candidate_inventory/new_official_train_matched.jsonl")
-    s90 = {str(x["item_id"]) for x in m90}
-    suite_set = set(suites)
-    seen: set[str] = set()
-    entries: list[dict[str, Any]] = []
+def _validate_row_schema_and_paths(
+    row: dict[str, Any],
+    expected_split: str,
+    bodypos_dir_resolved: Path,
+) -> dict[str, Any]:
+    missing = [k for k in REQUIRED_ROW_KEYS if k not in row]
+    if missing:
+        raise ValueError(f"{expected_split} 行缺少字段 {missing}：{row.get('item_id')}")
+    if str(row["split"]) != expected_split:
+        raise ValueError(f"{row['item_id']} 的 split={row['split']} 与期望 {expected_split} 不符。")
+    steps = int(row["steps"])
+    expected_wins = len(range(SLOT_STRIDE, steps - ACTION_HORIZON, 1))
+    if expected_wins <= 0 or int(row["windows"]) != expected_wins:
+        raise ValueError(f"{row['item_id']} windows={row['windows']} != 期望 {expected_wins}（steps={steps}）。")
 
-    def _append(source: str, row: dict[str, Any], feat_root: Path, roi_npz: Path, hdf5_path: Path) -> None:
-        item_id = str(row["item_id"])
-        suite = str(row["suite"])
-        if suite not in suite_set:
-            return
-        if item_id in seen:
-            raise ValueError(f"E023 清单存在重复 item_id：{item_id}")
-        seen.add(item_id)
-        entries.append({
-            "source": source,
-            "suite": suite,
-            "item_id": item_id,
-            "steps": int(row["steps"]),
-            "feat_root": feat_root,
-            "roi_npz": roi_npz,
-            "hdf5_path": hdf5_path,
-        })
+    roi_path = Path(row["roi_path"])
+    hdf5_path = Path(row["hdf5_path"])
+    lat0_path = Path(row["latents_path"])
+    latp_path = Path(row["latents_phases_path"])
+    fl14_path = Path(row["flow_14_path"])
+    for key_name, req in (
+        ("hdf5_path", hdf5_path),
+        ("roi_path", roi_path),
+        ("latents_path", lat0_path),
+        ("latents_phases_path", latp_path),
+        ("flow_14_path", fl14_path),
+    ):
+        if not req.is_file():
+            raise FileNotFoundError(f"{row['item_id']} 缺少 {key_name}：{req}")
 
-    for row in m1:
-        iid = str(row["item_id"])
-        if iid in s90:
-            _append(
-                "sync90", row,
-                root / "sync_obs/features_pilot_v2",
-                root / "sync_obs/grid" / iid / "sync_roi.npz",
-                root / "sync_obs/grid" / iid / "final_600.hdf5",
-            )
-        else:
-            _append(
-                "preview597", row,
-                root / "slow_data",
-                root / "slow_data" / f"{iid}.npz",
-                root / "official_manifest_grid" / iid / "final_600.hdf5",
-            )
-    for row in m78:
-        iid = str(row["item_id"])
-        _append(
-            "new78", row,
-            root / "sync_obs/candidate_inventory/features",
-            root / "sync_obs/candidate_inventory/roi" / f"{iid}.npz",
-            root / "official_manifest_grid" / iid / "final_600.hdf5",
+    in_bodypos_fix = roi_path.resolve().parent == bodypos_dir_resolved
+    if bool(row["roi_fixed_body_pos"]) != in_bodypos_fix:
+        raise ValueError(
+            f"{row['item_id']} 的 roi_fixed_body_pos={row['roi_fixed_body_pos']} "
+            f"与 roi_path={roi_path} 不一致（期望位于 {bodypos_dir_resolved}）。"
         )
-    return entries
 
-
-def read_source_group(item_id: str, roi_npz: Path) -> str:
-    """读取轨迹的示范来源组键 `task_prefix:demo_key`，用于按来源整组隔离训练与验证。"""
-    with np.load(roi_npz, allow_pickle=False) as d:
-        demo_key = str(d["demo_key"])
-    return f"{item_id.split('__l', 1)[0]}:{demo_key}"
+    return {
+        "item_id": str(row["item_id"]),
+        "suite": str(row["suite"]),
+        "subset": str(row["subset"]),
+        "split": str(row["split"]),
+        "source_group": str(row["source_group"]),
+        "dynamic_role": str(row.get("dynamic_role", "")),
+        "dynamic_eval_route": str(row.get("dynamic_eval_route", "")),
+        "roi_fixed_body_pos": bool(row["roi_fixed_body_pos"]),
+        "duplicate_cluster_id": None if row["duplicate_cluster_id"] is None else str(row["duplicate_cluster_id"]),
+        "duplicate_cluster_size": int(row["duplicate_cluster_size"]),
+        "steps": steps,
+        "windows_stride1": expected_wins,
+        "hdf5_path": hdf5_path,
+        "roi_npz": roi_path,
+        "lat0": lat0_path,
+        "latp": latp_path,
+        "fl14": fl14_path,
+    }
 
 
 def validate_zero_source_leakage(
     train_groups: set[str],
     val_groups: set[str],
     *,
-    train_ids: set[str] | None = None,
-    val_ids: set[str] | None = None,
+    train_ids: set[str],
+    val_ids: set[str],
 ) -> None:
-    """硬断言训练与验证在来源组（及轨迹编号）上零交集。"""
-    overlap = train_groups & val_groups
-    if overlap:
-        raise ValueError(f"训练与验证存在来源组泄漏（{len(overlap)} 组）：{sorted(overlap)[:5]}")
-    if train_ids is not None and val_ids is not None:
-        id_overlap = train_ids & val_ids
-        if id_overlap:
-            raise ValueError(f"训练与验证存在轨迹泄漏（{len(id_overlap)} 条）：{sorted(id_overlap)[:5]}")
+    """硬断言训练与验证在 item_id、source_group 及基础条件（__p 前缀）上零交集。"""
+    id_overlap = train_ids & val_ids
+    if id_overlap:
+        raise ValueError(f"训练与验证存在轨迹泄漏（{len(id_overlap)} 条）：{sorted(id_overlap)[:5]}")
+    sg_overlap = train_groups & val_groups
+    if sg_overlap:
+        raise ValueError(f"训练与验证存在来源组泄漏（{len(sg_overlap)} 组）：{sorted(sg_overlap)[:5]}")
+    tr_base = {i.split("__p", 1)[0] for i in train_ids}
+    va_base = {i.split("__p", 1)[0] for i in val_ids}
+    base_overlap = tr_base & va_base
+    if base_overlap:
+        raise ValueError(f"训练与验证存在基础条件泄漏（{len(base_overlap)} 组）：{sorted(base_overlap)[:5]}")
 
 
-def load_frozen_split_ids(split_json: Path, split: str) -> tuple[set[str], set[str], set[str]]:
-    """读取冻结分折 JSON，要求同时提供 train/val item_id 列表并校验两者零重叠。"""
-    obj = json.loads(Path(split_json).resolve(strict=True).read_text(encoding="utf-8"))
-    if "train" not in obj or "val" not in obj:
-        raise ValueError(f"分折文件缺少 train/val 字段：{split_json}")
-    train_ids = {str(x) for x in obj["train"]}
-    val_ids = {str(x) for x in obj["val"]}
-    if not train_ids or not val_ids:
-        raise ValueError(f"分折文件 train/val 不能为空：{split_json}")
-    if train_ids & val_ids:
-        raise ValueError(f"分折文件 train/val 存在重复 item_id：{sorted(train_ids & val_ids)[:5]}")
-    if split == "train":
-        selected = train_ids
-    elif split == "val":
-        selected = val_ids
-    else:
-        raise ValueError(f"使用分折文件时 split 必须为 train 或 val，实得：{split}")
-    return selected, train_ids, val_ids
+def load_split_v1_rows(
+    train_jsonl: Path,
+    val_jsonl: Path,
+    *,
+    split: str,
+    suites: tuple[str, ...] = SUITES,
+    bodypos_fix_roi_dir: Path = BODYPOS_FIX_ROI_DIR,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """读取并校验 split_v1/{train,val}.jsonl，返回选定分折条目与全量隔离核验摘要。"""
+    if split not in ("train", "val"):
+        raise ValueError(f"split 必须为 train 或 val，实得：{split}")
+    bodypos_resolved = Path(bodypos_fix_roi_dir).resolve(strict=True)
+    raw_tr = _read_jsonl(train_jsonl)
+    raw_va = _read_jsonl(val_jsonl)
+
+    tr_entries: list[dict[str, Any]] = []
+    va_entries: list[dict[str, Any]] = []
+    tr_seen: set[str] = set()
+    va_seen: set[str] = set()
+
+    for r in raw_tr:
+        e = _validate_row_schema_and_paths(r, "train", bodypos_resolved)
+        if e["item_id"] in tr_seen:
+            raise ValueError(f"train.jsonl 存在重复 item_id：{e['item_id']}")
+        tr_seen.add(e["item_id"])
+        tr_entries.append(e)
+
+    for r in raw_va:
+        e = _validate_row_schema_and_paths(r, "val", bodypos_resolved)
+        if e["item_id"] in va_seen:
+            raise ValueError(f"val.jsonl 存在重复 item_id：{e['item_id']}")
+        va_seen.add(e["item_id"])
+        va_entries.append(e)
+
+    validate_zero_source_leakage(
+        {e["source_group"] for e in tr_entries},
+        {e["source_group"] for e in va_entries},
+        train_ids=tr_seen,
+        val_ids=va_seen,
+    )
+
+    suite_set = set(suites)
+    selected_all = tr_entries if split == "train" else va_entries
+    selected = [e for e in selected_all if e["suite"] in suite_set]
+    if not selected:
+        raise RuntimeError(f"按 suites={suites} 过滤后 {split} 集为空。")
+
+    audit = {
+        "train_total": len(tr_entries),
+        "val_total": len(va_entries),
+        "train_bodypos_fix": sum(e["roi_fixed_body_pos"] for e in tr_entries),
+        "val_bodypos_fix": sum(e["roi_fixed_body_pos"] for e in va_entries),
+        "train_source_groups": len({e["source_group"] for e in tr_entries}),
+        "val_source_groups": len({e["source_group"] for e in va_entries}),
+        "train_dup_episodes": sum(e["duplicate_cluster_id"] is not None for e in tr_entries),
+        "val_dup_episodes": sum(e["duplicate_cluster_id"] is not None for e in va_entries),
+    }
+    return selected, audit
 
 
 def pool_task_roi_to_14x13(masks_56: np.ndarray, step: int) -> torch.Tensor:
     """将未来 4 个 StreamingWanVAE 潜槽覆盖帧的任务目标掩码汇聚至 (4, 14, 13) 的 [0, 1] 权重。
 
-    StreamingWanVAE 在控制步 step 对应的第 j 个未来槽 (j=1..4) 覆盖帧区间
-    [step + 4*(j-1) + 1 .. step + 4*j]。此处对多目标取并集、对槽内 4 帧取最大值，
-    再用 avg_pool2d(4, 4) 池化到 14x14 并裁去拼缝列 13，保留主视角 14x13 网格。
+    第 j 个未来槽 (j=1..4) 覆盖帧区间 [step + 4*(j-1) + 1 .. step + 4*j]。
+    对多目标取并集、对槽内 4 帧取最大值，再用 avg_pool2d(4, 4) 池化到 14x14 并裁去拼缝列 13。
     仅用于未来视频损失监督，严禁进入任何模型前向输入或部署路径。
     """
     if masks_56.ndim != 4 or masks_56.shape[2:] != (56, 56):
         raise ValueError(f"masks_56 形状应为 (T, N_obj, 56, 56)，实得 {masks_56.shape}")
     T = masks_56.shape[0]
-    end_needed = step + ACTION_HORIZON
-    if step < SLOT_STRIDE or end_needed >= T:
-        raise IndexError(f"step={step} 越界（需要 end={end_needed} < T={T}）")
+    if step < SLOT_STRIDE or step + ACTION_HORIZON >= T:
+        raise IndexError(f"step={step} 越界（需要 end={step + ACTION_HORIZON} < T={T}）")
     slots = []
     for j in range(1, FUTURE_SLOTS + 1):
         start_f = step + SLOT_STRIDE * (j - 1) + 1
         end_f = step + SLOT_STRIDE * j + 1
-        # (4, N_obj, 56, 56) -> (56, 56) in [0, 1]
-        slot_u8 = masks_56[start_f:end_f].max(axis=(0, 1))
-        slots.append(slot_u8)
-    arr = np.stack(slots, axis=0).astype(np.float32) / 255.0  # (4, 56, 56)
+        slots.append(masks_56[start_f:end_f].max(axis=(0, 1)))
+    arr = np.stack(slots, axis=0).astype(np.float32) / 255.0
     pooled = F.avg_pool2d(torch.from_numpy(arr).unsqueeze(1), kernel_size=4, stride=4).squeeze(1)
     return pooled[:, :, :13].clamp(0.0, 1.0)
 
 
 class E023SlowDataset(Dataset):
-    """E023 慢环训练/验证数据集：复用 E021 的 4 相位潜槽与因果 3 槽流接口，适配新 F1、next_actions 与任务 ROI。"""
+    """E023 慢环训练/验证数据集：严格按 split_v1 JSONL 真实路径读取，保留全部样本与原有权重。"""
 
     def __init__(
         self,
-        e023_root: Path = DEFAULT_E023_RUN_ROOT,
+        train_jsonl: Path = DEFAULT_TRAIN_JSONL,
+        val_jsonl: Path = DEFAULT_VAL_JSONL,
         text_root: Path = DEFAULT_TEXT_ROOT,
         stats_path: Path = DYNAMIC_STATS,
         *,
-        split: str = "all",
-        split_json: Path | None = None,
+        split: str = "train",
         suites: tuple[str, ...] = SUITES,
         history_offsets: tuple[int, int, int] = (2, 1, 0),
         sample_stride: int = 1,
-        allowed_item_ids: set[str] | None = None,
+        bodypos_fix_roi_dir: Path = BODYPOS_FIX_ROI_DIR,
     ):
         if sample_stride not in (1, SLOT_STRIDE):
             raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
-        if split not in ("all", "train", "val"):
-            raise ValueError(f"不支持的 split：{split}")
-        if split in ("train", "val") and split_json is None and allowed_item_ids is None:
-            raise ValueError("split 为 train/val 时必须显式传入冻结的 --split-json，禁止隐式猜测分折。")
         self.text_root = Path(text_root)
         self.history_offsets = torch.tensor(history_offsets)
         self.sample_stride = int(sample_stride)
         self.split = split
+        self.train_jsonl = Path(train_jsonl).resolve(strict=True)
+        self.val_jsonl = Path(val_jsonl).resolve(strict=True)
 
-        all_entries = build_e023_entries(e023_root, suites=suites)
-        if split_json is not None:
-            selected_ids, train_ids, val_ids = load_frozen_split_ids(split_json, split)
-            by_id = {e["item_id"]: e for e in all_entries}
-            unknown = (train_ids | val_ids) - set(by_id)
-            if unknown:
-                raise ValueError(f"分折文件含 E023 清单外 item_id：{sorted(unknown)[:5]}")
-            tr_groups = {read_source_group(i, by_id[i]["roi_npz"]) for i in train_ids}
-            va_groups = {read_source_group(i, by_id[i]["roi_npz"]) for i in val_ids}
-            validate_zero_source_leakage(tr_groups, va_groups, train_ids=train_ids, val_ids=val_ids)
-            entries = [e for e in all_entries if e["item_id"] in selected_ids]
-        elif allowed_item_ids is not None:
-            entries = [e for e in all_entries if e["item_id"] in allowed_item_ids]
-        else:
-            entries = all_entries
-
-        if not entries:
-            raise RuntimeError("筛选后 E023 数据集为空。")
-
-        self.episodes: list[dict[str, Any]] = []
+        self.episodes, self.split_audit = load_split_v1_rows(
+            self.train_jsonl,
+            self.val_jsonl,
+            split=split,
+            suites=suites,
+            bodypos_fix_roi_dir=bodypos_fix_roi_dir,
+        )
         self.ends: list[int] = []
         num_samples = 0
-        for e in entries:
-            su, iid, T, froot = e["suite"], e["item_id"], e["steps"], e["feat_root"]
-            lat0 = froot / "latents" / su / f"{iid}.pt"
-            latp = froot / "latents_phases" / su / f"{iid}.pt"
-            fl14 = froot / "flow_14" / su / f"{iid}.pt"
-            for req in (lat0, latp, fl14, e["roi_npz"]):
-                if not req.is_file():
-                    raise FileNotFoundError(f"缺少 E023 必需文件：{req}")
-            # step + 16 <= T - 1（因 next_actions 长度为 T-1，索引 0..T-2）
-            windows = len(range(SLOT_STRIDE, T - ACTION_HORIZON, self.sample_stride))
-            if windows <= 0:
-                raise ValueError(f"{iid} 帧数 T={T} 不足以生成一个 16 步窗口。")
-            self.episodes.append({**e, "lat0": lat0, "latp": latp, "fl14": fl14})
+        for e in self.episodes:
+            windows = len(range(SLOT_STRIDE, e["steps"] - ACTION_HORIZON, self.sample_stride))
             num_samples += windows
             self.ends.append(num_samples)
 
@@ -227,6 +267,25 @@ class E023SlowDataset(Dataset):
         normalizer = LinearNormalizer(shapes, False, "min/max", None, stats)
         self.action_normalizer = normalizer.normalizers["action"]["default"]
         self.state_normalizer = normalizer.normalizers["state"]["default"]
+
+    def split_summary(self) -> dict[str, Any]:
+        dup_eps = [e for e in self.episodes if e["duplicate_cluster_id"] is not None]
+        dup_wins = sum(e["windows_stride1"] for e in dup_eps)
+        total_wins_s1 = sum(e["windows_stride1"] for e in self.episodes)
+        return {
+            "split": self.split,
+            "episodes": len(self.episodes),
+            "windows": self.ends[-1],
+            "sample_stride": self.sample_stride,
+            "source_groups": len({e["source_group"] for e in self.episodes}),
+            "bodypos_fix_count": sum(e["roi_fixed_body_pos"] for e in self.episodes),
+            "duplicate_cluster_episodes": len(dup_eps),
+            "duplicate_cluster_windows_stride1": dup_wins,
+            "duplicate_cluster_window_ratio_stride1": dup_wins / max(total_wins_s1, 1),
+            "by_suite": dict(sorted(Counter(e["suite"] for e in self.episodes).items())),
+            "by_subset": dict(sorted(Counter(e["subset"] for e in self.episodes).items())),
+            "split_audit": self.split_audit,
+        }
 
     def __len__(self) -> int:
         return self.ends[-1]
