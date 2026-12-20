@@ -34,6 +34,11 @@ DEFAULT_TRAIN_JSONL = DEFAULT_SPLIT_V1_DIR / "train.jsonl"
 DEFAULT_VAL_JSONL = DEFAULT_SPLIT_V1_DIR / "val.jsonl"
 BODYPOS_FIX_ROI_DIR = DEFAULT_E023_RUN_ROOT / "sync_obs/bodypos_fix/roi"
 DEFAULT_TEXT_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E006-asymmetric-dual-loop/E6.0/text-cache"
+EXPECTED_NEW_F1_CONTRACT = {
+    "suite_id": False,
+    "flow_interval_steps": 4,
+    "pixel_units": 256,
+}
 
 REQUIRED_ROW_KEYS = (
     "item_id",
@@ -118,6 +123,34 @@ def _validate_row_schema_and_paths(
         "latp": latp_path,
         "fl14": fl14_path,
     }
+
+
+def validate_flow14_provenance(
+    obj: dict[str, Any],
+    path: Path,
+    *,
+    expected_f1_checkpoint: Path,
+    expected_f1_status: str = "fixed_verified",
+) -> dict[str, Any]:
+    """强校验 flow_14 .pt 内嵌溯源元数据，防止手填 --f1-status 误用旧版未修复缓存。"""
+    prov = obj.get("provenance")
+    if not isinstance(prov, dict):
+        raise ValueError(
+            f"{path} 缺少 provenance 溯源元数据（实际键：{sorted(obj.keys())}），"
+            "严禁将其视作已修复新 F1 缓存启动正式训练。"
+        )
+    got_status = prov.get("f1_status")
+    if got_status != expected_f1_status:
+        raise ValueError(f"{path} 的 f1_status={got_status!r} != 期望 {expected_f1_status!r}")
+    got_ckpt = prov.get("f1_checkpoint")
+    if not got_ckpt or Path(got_ckpt).resolve() != Path(expected_f1_checkpoint).resolve():
+        raise ValueError(
+            f"{path} 的 f1_checkpoint={got_ckpt!r} 与期望 {str(Path(expected_f1_checkpoint).resolve())!r} 不一致。"
+        )
+    got_contract = prov.get("input_contract")
+    if got_contract != EXPECTED_NEW_F1_CONTRACT:
+        raise ValueError(f"{path} 的 input_contract={got_contract!r} != 期望 {EXPECTED_NEW_F1_CONTRACT!r}")
+    return prov
 
 
 def validate_zero_source_leakage(
@@ -238,15 +271,23 @@ class E023SlowDataset(Dataset):
         history_offsets: tuple[int, int, int] = (2, 1, 0),
         sample_stride: int = 1,
         bodypos_fix_roi_dir: Path = BODYPOS_FIX_ROI_DIR,
+        require_flow_provenance: bool = False,
+        expected_f1_checkpoint: Path | None = None,
+        expected_f1_status: str = "fixed_verified",
     ):
         if sample_stride not in (1, SLOT_STRIDE):
             raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
+        if require_flow_provenance and expected_f1_checkpoint is None:
+            raise ValueError("启用 require_flow_provenance=True 时必须显式指定 expected_f1_checkpoint。")
         self.text_root = Path(text_root)
         self.history_offsets = torch.tensor(history_offsets)
         self.sample_stride = int(sample_stride)
         self.split = split
         self.train_jsonl = Path(train_jsonl).resolve(strict=True)
         self.val_jsonl = Path(val_jsonl).resolve(strict=True)
+        self.require_flow_provenance = bool(require_flow_provenance)
+        self.expected_f1_checkpoint = Path(expected_f1_checkpoint).resolve() if expected_f1_checkpoint is not None else None
+        self.expected_f1_status = str(expected_f1_status)
 
         self.episodes, self.split_audit = load_split_v1_rows(
             self.train_jsonl,
@@ -255,6 +296,15 @@ class E023SlowDataset(Dataset):
             suites=suites,
             bodypos_fix_roi_dir=bodypos_fix_roi_dir,
         )
+        if self.require_flow_provenance:
+            for e in self.episodes:
+                obj = torch.load(e["fl14"], map_location="cpu", weights_only=True)
+                validate_flow14_provenance(
+                    obj,
+                    e["fl14"],
+                    expected_f1_checkpoint=self.expected_f1_checkpoint,
+                    expected_f1_status=self.expected_f1_status,
+                )
         self.ends: list[int] = []
         num_samples = 0
         for e in self.episodes:
@@ -284,6 +334,8 @@ class E023SlowDataset(Dataset):
             "duplicate_cluster_window_ratio_stride1": dup_wins / max(total_wins_s1, 1),
             "by_suite": dict(sorted(Counter(e["suite"] for e in self.episodes).items())),
             "by_subset": dict(sorted(Counter(e["subset"] for e in self.episodes).items())),
+            "flow14_parent_dirs": dict(sorted(Counter(str(e["fl14"].parents[2]) for e in self.episodes).items())),
+            "flow_provenance_verified": self.require_flow_provenance,
             "split_audit": self.split_audit,
         }
 

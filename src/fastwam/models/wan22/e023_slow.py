@@ -165,9 +165,24 @@ class E23Slow(E21Slow):
 
         roi_err_sum = main_err[roi_mask].sum() if roi_mask.any() else main_err.new_zeros(())
         roi_err_count = roi_mask.sum().to(dtype=main_err.dtype)
-        roi_video_mse = roi_err_sum / roi_err_count.clamp_min(1.0)
+        mode_roi_video_mse = roi_err_sum / roi_err_count.clamp_min(1.0)
         bg_mask = ~roi_mask
         bg_main_mse = main_err[bg_mask].mean() if bg_mask.any() else main_err.new_zeros(())
+
+        # 固定分母诊断：全部三组 (uniform / exo_motion / task_roi) 均在同一 task_roi_fut > 0.05 掩码上评估，不参与反向传播
+        if "task_roi_fut" not in batch:
+            raise KeyError("E23Slow 前向必须提供 task_roi_fut 供跨组同分母诊断（不进入部署输入或梯度）。")
+        task_eval_mask = batch["task_roi_fut"].to(device=main_err.device, dtype=torch.float32).detach() > 0.05
+        if task_eval_mask.shape != main_err.shape:
+            raise ValueError(f"task_roi_fut 形状 {tuple(task_eval_mask.shape)} != main_err {tuple(main_err.shape)}")
+        task_bg_mask = ~task_eval_mask
+        task_roi_err_sum = main_err[task_eval_mask].sum() if task_eval_mask.any() else main_err.new_zeros(())
+        task_roi_err_count = task_eval_mask.sum().to(dtype=main_err.dtype)
+        task_bg_err_sum = main_err[task_bg_mask].sum() if task_bg_mask.any() else main_err.new_zeros(())
+        task_bg_err_count = task_bg_mask.sum().to(dtype=main_err.dtype)
+        task_roi_video_loss = task_roi_err_sum / task_roi_err_count.clamp_min(1.0)
+        task_bg_main_mse = task_bg_err_sum / task_bg_err_count.clamp_min(1.0)
+
         action_mse = ((action_error * ~clean).sum(dim=1) / (~clean).sum(dim=1)).mean()
 
         eff_alpha = 0.0 if self.roi_mode == "uniform" else self.roi_alpha
@@ -189,9 +204,15 @@ class E23Slow(E21Slow):
             "main_mse": main_err.detach().mean(),
             "wrist_mse": wrist_err.detach().mean(),
             "bg_main_mse": bg_main_mse.detach(),
-            "exo_roi_video_loss": roi_video_mse.detach(),
+            "exo_roi_video_loss": mode_roi_video_mse.detach(),
             "roi_err_sum": roi_err_sum.detach(),
             "roi_err_count": roi_err_count.detach(),
+            "task_roi_video_loss": task_roi_video_loss.detach(),
+            "task_roi_err_sum": task_roi_err_sum.detach(),
+            "task_roi_err_count": task_roi_err_count.detach(),
+            "task_bg_main_mse": task_bg_main_mse.detach(),
+            "task_bg_err_sum": task_bg_err_sum.detach(),
+            "task_bg_err_count": task_bg_err_count.detach(),
             "roi_weight_mean": m_k.detach().mean(),
             "action_mse": action_mse.detach(),
             "arm_mask_available": torch.tensor(arm_mask is not None, device=main_err.device),
@@ -222,7 +243,7 @@ def load_e23_slow(
     prior_alphas: tuple[float, float, float, float] = UNIFIED_224PX_ALPHAS,
     text_encoder: bool = False,
 ) -> E23Slow:
-    stats_resolved = Path(stats_path).resolve(strict=True)
+    Path(stats_path).resolve(strict=True)
     with initialize_config_dir(version_base="1.3", config_dir=str(config_root)):
         cfg = compose(config_name="sim_libero", overrides=[
             "task=libero_joint_2cam224_1e-4",
