@@ -39,6 +39,22 @@ EXPECTED_NEW_F1_CONTRACT = {
     "flow_interval_steps": 4,
     "pixel_units": 256,
 }
+F1_STATUS_VALIDATION_ONLY = "validation_only_pending_fix"
+F1_STATUS_ORIGINAL_E022 = "original_e022_epoch30_unretrained_verified"
+F1_STATUS_FIXED = "fixed_verified"
+ALL_F1_STATUSES = (
+    F1_STATUS_VALIDATION_ONLY,
+    F1_STATUS_ORIGINAL_E022,
+    F1_STATUS_FIXED,
+)
+FORMAL_F1_STATUSES = (
+    F1_STATUS_ORIGINAL_E022,
+    F1_STATUS_FIXED,
+)
+ORIGINAL_E022_F1_ORIGIN = (
+    "wumeng:E022-physical-gt-dataset/f1_gt_train_20261217_230723/best.pt "
+    "(epoch=30, no_id, unretrained, bitwise equal to ictgpu E022 new_f1.pt)"
+)
 
 REQUIRED_ROW_KEYS = (
     "item_id",
@@ -130,18 +146,26 @@ def validate_flow14_provenance(
     path: Path,
     *,
     expected_f1_checkpoint: Path,
-    expected_f1_status: str = "fixed_verified",
+    expected_f1_status: str = F1_STATUS_ORIGINAL_E022,
 ) -> dict[str, Any]:
-    """强校验 flow_14 .pt 内嵌溯源元数据，防止手填 --f1-status 误用旧版未修复缓存。"""
+    """强校验 flow_14 .pt 内嵌溯源元数据，防止手填 --f1-status 或将旧无溯源缓存直接改标使用。"""
+    if expected_f1_status not in ALL_F1_STATUSES:
+        raise ValueError(f"非法 expected_f1_status={expected_f1_status!r}，允许：{ALL_F1_STATUSES}")
     prov = obj.get("provenance")
     if not isinstance(prov, dict):
         raise ValueError(
             f"{path} 缺少 provenance 溯源元数据（实际键：{sorted(obj.keys())}），"
-            "严禁将其视作已修复新 F1 缓存启动正式训练。"
+            "严禁将旧无溯源缓存直接视作已验证缓存启动正式训练。"
         )
     got_status = prov.get("f1_status")
     if got_status != expected_f1_status:
         raise ValueError(f"{path} 的 f1_status={got_status!r} != 期望 {expected_f1_status!r}")
+    if expected_f1_status == F1_STATUS_ORIGINAL_E022 and prov.get("retrained") is not False:
+        raise ValueError(
+            f"{path} 声明 {F1_STATUS_ORIGINAL_E022}，必须显式标注 retrained=False（实得：{prov.get('retrained')!r}）。"
+        )
+    if expected_f1_status == F1_STATUS_FIXED and prov.get("retrained") is False:
+        raise ValueError(f"{path} 声明 {F1_STATUS_FIXED}，但 retrained=False，严禁冒用已重训状态。")
     got_ckpt = prov.get("f1_checkpoint")
     if not got_ckpt or Path(got_ckpt).resolve() != Path(expected_f1_checkpoint).resolve():
         raise ValueError(
@@ -273,7 +297,7 @@ class E023SlowDataset(Dataset):
         bodypos_fix_roi_dir: Path = BODYPOS_FIX_ROI_DIR,
         require_flow_provenance: bool = False,
         expected_f1_checkpoint: Path | None = None,
-        expected_f1_status: str = "fixed_verified",
+        expected_f1_status: str = F1_STATUS_ORIGINAL_E022,
     ):
         if sample_stride not in (1, SLOT_STRIDE):
             raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
