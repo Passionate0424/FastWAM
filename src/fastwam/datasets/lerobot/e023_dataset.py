@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow.parquet as parquet
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
@@ -34,6 +35,9 @@ DEFAULT_TRAIN_JSONL = DEFAULT_SPLIT_V1_DIR / "train.jsonl"
 DEFAULT_VAL_JSONL = DEFAULT_SPLIT_V1_DIR / "val.jsonl"
 BODYPOS_FIX_ROI_DIR = DEFAULT_E023_RUN_ROOT / "sync_obs/bodypos_fix/roi"
 DEFAULT_TEXT_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E006-asymmetric-dual-loop/E6.0/text-cache"
+DEFAULT_OFFICIAL_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E006-asymmetric-dual-loop/data/fastwam_gripperfixed"
+DEFAULT_OFFICIAL_LATENTS_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E006-asymmetric-dual-loop/E6.0/latents"
+DEFAULT_OFFICIAL_FLOW14_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E023-flow14-official1800-orig-e022/flow_14"
 EXPECTED_NEW_F1_CONTRACT = {
     "suite_id": False,
     "flow_interval_steps": 4,
@@ -207,8 +211,8 @@ def load_split_v1_rows(
     bodypos_fix_roi_dir: Path = BODYPOS_FIX_ROI_DIR,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """读取并校验 split_v1/{train,val}.jsonl，返回选定分折条目与全量隔离核验摘要。"""
-    if split not in ("train", "val"):
-        raise ValueError(f"split 必须为 train 或 val，实得：{split}")
+    if split not in ("train", "val", "all"):
+        raise ValueError(f"split 必须为 train、val 或 all，实得：{split}")
     bodypos_resolved = Path(bodypos_fix_roi_dir).resolve(strict=True)
     raw_tr = _read_jsonl(train_jsonl)
     raw_va = _read_jsonl(val_jsonl)
@@ -240,7 +244,10 @@ def load_split_v1_rows(
     )
 
     suite_set = set(suites)
-    selected_all = tr_entries if split == "train" else va_entries
+    if split == "all":
+        selected_all = tr_entries + va_entries
+    else:
+        selected_all = tr_entries if split == "train" else va_entries
     selected = [e for e in selected_all if e["suite"] in suite_set]
     if not selected:
         raise RuntimeError(f"按 suites={suites} 过滤后 {split} 集为空。")
@@ -314,6 +321,7 @@ class E023SlowDataset(Dataset):
         expected_f1_checkpoint: Path | None = None,
         expected_f1_status: str = F1_STATUS_ORIGINAL_E022,
         coldstart_dir: Path | None = None,
+        mask_action_loss: bool = False,
     ):
         if sample_stride not in (1, SLOT_STRIDE):
             raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
@@ -329,6 +337,7 @@ class E023SlowDataset(Dataset):
         self.expected_f1_checkpoint = Path(expected_f1_checkpoint).resolve() if expected_f1_checkpoint is not None else None
         self.expected_f1_status = str(expected_f1_status)
         self.coldstart_dir = Path(coldstart_dir).resolve(strict=True) if coldstart_dir is not None else None
+        self.mask_action_loss = bool(mask_action_loss)
 
         self.episodes, self.split_audit = load_split_v1_rows(
             self.train_jsonl,
@@ -467,8 +476,8 @@ class E023SlowDataset(Dataset):
         e = self.episodes[episode_idx]
         p = self.coldstart_dir / e["suite"] / f"{e['item_id']}.pt"
         obj = torch.load(p, map_location="cpu", weights_only=True)
-        if obj.get("item_id") != e["item_id"] or obj.get("suite") != e["suite"] or obj.get("split") != self.split:
-            raise ValueError(f"{p} 元信息与清单不符：{obj.get('item_id')}/{obj.get('suite')}/{obj.get('split')}")
+        if obj.get("item_id") != e["item_id"] or obj.get("suite") != e["suite"] or obj.get("split") != e["split"]:
+            raise ValueError(f"{p} 元信息与清单不符：{obj.get('item_id')}/{obj.get('suite')}/{obj.get('split')} != {e['split']}")
         slot = obj["slot_cold"]
         fut = obj["fut_cold"]
         pr = obj["proprio_init"]
@@ -511,6 +520,7 @@ class E023SlowDataset(Dataset):
             "exo_fut_next": zeros_fut.clone(),
             "exo_fut_next_valid": torch.zeros(FUTURE_SLOTS, dtype=torch.bool),
             "task_roi_fut": pool_task_roi_to_14x13_cold(npz["masks"]),
+            "action_loss_mask": torch.tensor(1.0, dtype=torch.float32),
             "episode_index": episode_idx,
             "control_step": 0,
         }
@@ -559,6 +569,213 @@ class E023SlowDataset(Dataset):
             "exo_fut_next": exo_fut_next,
             "exo_fut_next_valid": exo_fut_next_valid,
             "task_roi_fut": task_roi_fut,
+            "action_loss_mask": torch.tensor(0.0 if self.mask_action_loss else 1.0, dtype=torch.float32),
+            "episode_index": episode_idx,
+            "control_step": step,
+        }
+
+
+class E023Official1800Dataset(Dataset):
+    """官方 1,800 条规范动态集（全量无 val 切分）：提供多源动作与基础视频监督，task_roi_fut 置零。"""
+
+    def __init__(
+        self,
+        dataset_root: Path = DEFAULT_OFFICIAL_ROOT,
+        latent_root: Path = DEFAULT_OFFICIAL_LATENTS_ROOT,
+        flow14_root: Path = DEFAULT_OFFICIAL_FLOW14_ROOT,
+        text_root: Path = DEFAULT_TEXT_ROOT,
+        stats_path: Path = DYNAMIC_STATS,
+        *,
+        suites: tuple[str, ...] = SUITES,
+        history_offsets: tuple[int, int, int] = (2, 1, 0),
+        sample_stride: int = 1,
+        require_flow_provenance: bool = False,
+        expected_f1_checkpoint: Path | None = None,
+        expected_f1_status: str = F1_STATUS_ORIGINAL_E022,
+    ):
+        if sample_stride not in (1, SLOT_STRIDE):
+            raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
+        if require_flow_provenance and expected_f1_checkpoint is None:
+            raise ValueError("启用 require_flow_provenance=True 时必须显式指定 expected_f1_checkpoint。")
+        self.dataset_root = Path(dataset_root).resolve(strict=True)
+        self.latent_root = Path(latent_root).resolve(strict=True)
+        self.phase_root = self.latent_root.parent / "latents_phases"
+        self.flow14_root = Path(flow14_root).resolve(strict=True)
+        self.text_root = Path(text_root).resolve(strict=True)
+        self.history_offsets = torch.tensor(history_offsets)
+        self.sample_stride = int(sample_stride)
+        self.require_flow_provenance = bool(require_flow_provenance)
+        self.expected_f1_checkpoint = Path(expected_f1_checkpoint).resolve() if expected_f1_checkpoint is not None else None
+        self.expected_f1_status = str(expected_f1_status)
+
+        self.episodes: list[dict[str, Any]] = []
+        self.ends: list[int] = []
+        num_samples = 0
+        for suite in suites:
+            suite_dir = self.dataset_root / suite
+            info = json.loads((suite_dir / "meta/info.json").read_text(encoding="utf-8"))
+            rows = [json.loads(line) for line in (suite_dir / "meta/episodes.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+            rows.sort(key=lambda item: int(item["episode_index"]))
+            for row in rows:
+                ep_idx = int(row["episode_index"])
+                steps = int(row["length"])
+                windows = len(range(SLOT_STRIDE, steps - ACTION_HORIZON, self.sample_stride))
+                if windows <= 0:
+                    raise ValueError(f"{suite}/{ep_idx} 不足以生成一个 16 步动作窗口（steps={steps}）。")
+                data_path = suite_dir / info["data_path"].format(
+                    episode_chunk=ep_idx // int(info["chunks_size"]),
+                    episode_index=ep_idx,
+                )
+                lat0 = self.latent_root / suite / f"episode_{ep_idx:06d}.pt"
+                latp = self.phase_root / suite / f"episode_{ep_idx:06d}.pt"
+                fl14 = self.flow14_root / suite / f"episode_{ep_idx:06d}.pt"
+                for key_name, req in (("data_path", data_path), ("lat0", lat0), ("fl14", fl14)):
+                    if not req.is_file():
+                        raise FileNotFoundError(f"official {suite}/{ep_idx} 缺少 {key_name}：{req}")
+                if self.sample_stride == 1 and not latp.is_file():
+                    raise FileNotFoundError(f"official {suite}/{ep_idx} 缺少 latp：{latp}")
+                if self.require_flow_provenance:
+                    obj = torch.load(fl14, map_location="cpu", weights_only=True)
+                    validate_flow14_provenance(
+                        obj,
+                        fl14,
+                        expected_f1_checkpoint=self.expected_f1_checkpoint,
+                        expected_f1_status=self.expected_f1_status,
+                    )
+                self.episodes.append({
+                    "suite": suite,
+                    "episode_index": ep_idx,
+                    "steps": steps,
+                    "language": str(row["tasks"][0]),
+                    "data_path": data_path,
+                    "lat0": lat0,
+                    "latp": latp,
+                    "fl14": fl14,
+                })
+                num_samples += windows
+                self.ends.append(num_samples)
+        if not self.episodes:
+            raise RuntimeError(f"E023Official1800Dataset 未加载到任何轨迹：{self.dataset_root}")
+
+        stats = load_dataset_stats_from_json(str(Path(stats_path).resolve(strict=True)))
+        shapes = {key: [{"key": "default"}] for key in ("action", "state")}
+        normalizer = LinearNormalizer(shapes, False, "min/max", None, stats)
+        self.action_normalizer = normalizer.normalizers["action"]["default"]
+        self.state_normalizer = normalizer.normalizers["state"]["default"]
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "episodes": len(self.episodes),
+            "windows": self.ends[-1],
+            "sample_stride": self.sample_stride,
+            "by_suite": dict(sorted(Counter(e["suite"] for e in self.episodes).items())),
+            "flow_provenance_verified": self.require_flow_provenance,
+            "dataset_root": str(self.dataset_root),
+            "latent_root": str(self.latent_root),
+            "flow14_root": str(self.flow14_root),
+        }
+
+    def __len__(self) -> int:
+        return self.ends[-1]
+
+    @lru_cache(maxsize=256)
+    def _load_episode(self, episode_idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        e = self.episodes[episode_idx]
+        T = e["steps"]
+        tbl = parquet.read_table(e["data_path"], columns=["frame_index", "action", "observation.state"])
+        if tbl["frame_index"].to_pylist() != list(range(T)):
+            raise ValueError(f"{e['data_path']} 控制步不连续或帧数不匹配。")
+        actions = torch.tensor(tbl["action"].to_pylist(), dtype=torch.float32)
+        states = torch.tensor(tbl["observation.state"].to_pylist(), dtype=torch.float32)
+        if actions.shape != (T, 7) or states.shape != (T, 8):
+            raise ValueError(f"{e['data_path']} 形状异常：actions={actions.shape}, states={states.shape}")
+        if not torch.isfinite(actions).all() or not torch.isfinite(states).all():
+            raise ValueError(f"{e['data_path']} 存在非有限动作或本体状态。")
+        uniq_grip = torch.unique(actions[:, 6])
+        if not torch.isin(uniq_grip, torch.tensor([0.0, 1.0], dtype=actions.dtype)).all():
+            raise ValueError(f"{e['data_path']} 夹爪取值非法（期望 0/1）：{uniq_grip}")
+        enc = torch.load(e["lat0"], map_location="cpu", weights_only=True, mmap=True)
+        expected = torch.arange(SLOT_STRIDE, T, SLOT_STRIDE)
+        if enc["num_frames"] != T or not torch.equal(enc["frame_indices"], expected):
+            raise ValueError(f"{e['lat0']} 潜槽帧索引未对齐。")
+        return actions, states, enc["latents"]
+
+    @lru_cache(maxsize=256)
+    def _load_shifted(self, episode_idx: int) -> dict[int, dict[str, torch.Tensor]]:
+        e = self.episodes[episode_idx]
+        obj = torch.load(e["latp"], map_location="cpu", weights_only=True, mmap=True)
+        if obj["num_frames"] != e["steps"] or set(obj["phases"]) != {1, 2, 3}:
+            raise ValueError(f"{e['latp']} 相移潜槽不完整。")
+        for offset, phase in obj["phases"].items():
+            expected = torch.arange(offset + SLOT_STRIDE, e["steps"], SLOT_STRIDE)
+            if not torch.equal(phase["frame_indices"], expected) or phase["latents"].shape != (len(expected), 48, 14, 28):
+                raise ValueError(f"{e['latp']} 相位 {offset} 潜槽未对齐。")
+        return obj["phases"]
+
+    @lru_cache(maxsize=256)
+    def _load_flow14(self, episode_idx: int) -> torch.Tensor:
+        e = self.episodes[episode_idx]
+        obj = torch.load(e["fl14"], map_location="cpu", weights_only=True)
+        exo = obj["exo_14"]
+        if obj["num_frames"] != e["steps"] or exo.shape != (e["steps"] - SLOT_STRIDE, 2, 14, 14) or exo.dtype != torch.float16:
+            raise ValueError(f"{e['fl14']} exo_14 形状或类型异常：{exo.shape}, {exo.dtype}")
+        return exo
+
+    @lru_cache(maxsize=64)
+    def _load_context(self, language: str) -> tuple[torch.Tensor, torch.Tensor]:
+        prompt = DEFAULT_PROMPT.format(task=language)
+        filename = f"{hashlib.sha256(prompt.encode('utf-8')).hexdigest()}.t5_len128.wan22ti2v5b.pt"
+        path = self.text_root / filename
+        if not path.is_file():
+            raise FileNotFoundError(f"缺少 T5 文本缓存：{path}（task={language}）")
+        encoded = torch.load(path, map_location="cpu", weights_only=True)
+        mask = encoded["mask"].bool()
+        return encoded["context"].masked_fill(~mask.unsqueeze(1), 0), torch.ones_like(mask)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        episode_idx = bisect_right(self.ends, index)
+        first_index = self.ends[episode_idx - 1] if episode_idx else 0
+        step = SLOT_STRIDE + self.sample_stride * (index - first_index)
+        slot, offset = divmod(step - SLOT_STRIDE, SLOT_STRIDE)
+
+        actions, states, latents = self._load_episode(episode_idx)
+        if offset:
+            latents = self._load_shifted(episode_idx)[offset]["latents"]
+        history = latents[(slot - self.history_offsets).clamp_min(0)].transpose(0, 1)
+        future = latents[slot + 1:slot + 1 + FUTURE_SLOTS].transpose(0, 1)
+
+        raw_action = actions[step:step + ACTION_HORIZON]
+        if raw_action.shape != (ACTION_HORIZON, 7):
+            raise RuntimeError(f"窗口动作形状异常：{raw_action.shape}")
+        action_norm = self.action_normalizer.forward(raw_action).clamp(-1.0, 1.0)
+        proprio_raw = states[step]
+        proprio_norm = self.state_normalizer.forward(proprio_raw)
+
+        exo_in = self._load_flow14(episode_idx)
+        exo_hist = build_causal_3slot_exo(exo_in, step)
+        max_idx = exo_in.shape[0] - 1
+        raw_fut = [step + SLOT_STRIDE * (k - 1) for k in range(1, FUTURE_SLOTS + 1)]
+        raw_fut_next = [step + SLOT_STRIDE * k for k in range(1, FUTURE_SLOTS + 1)]
+        exo_fut = exo_in[[min(max(i, 0), max_idx) for i in raw_fut]]
+        exo_fut_next = exo_in[[min(max(i, 0), max_idx) for i in raw_fut_next]]
+        exo_fut_next_valid = torch.tensor([0 <= i <= max_idx for i in raw_fut_next], dtype=torch.bool)
+
+        context, context_mask = self._load_context(self.episodes[episode_idx]["language"])
+        return {
+            "history": history,
+            "future": future,
+            "action": action_norm,
+            "action_raw": raw_action,
+            "proprio": proprio_norm,
+            "proprio_raw": proprio_raw,
+            "context": context,
+            "context_mask": context_mask,
+            "exo_hist": exo_hist,
+            "exo_fut": exo_fut,
+            "exo_fut_next": exo_fut_next,
+            "exo_fut_next_valid": exo_fut_next_valid,
+            "task_roi_fut": torch.zeros((FUTURE_SLOTS, 14, 13), dtype=torch.float32),
+            "action_loss_mask": torch.tensor(1.0, dtype=torch.float32),
             "episode_index": episode_idx,
             "control_step": step,
         }

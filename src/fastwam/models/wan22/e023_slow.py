@@ -183,7 +183,20 @@ class E23Slow(E21Slow):
         task_roi_video_loss = task_roi_err_sum / task_roi_err_count.clamp_min(1.0)
         task_bg_main_mse = task_bg_err_sum / task_bg_err_count.clamp_min(1.0)
 
-        action_mse = ((action_error * ~clean).sum(dim=1) / (~clean).sum(dim=1)).mean()
+        per_sample_act = (action_error * ~clean).sum(dim=1) / (~clean).sum(dim=1)
+        act_mask = batch.get("action_loss_mask")
+        if act_mask is not None:
+            w = act_mask.to(device=per_sample_act.device, dtype=per_sample_act.dtype)
+            if w.shape != (size,):
+                raise ValueError(f"action_loss_mask 形状 {tuple(w.shape)} != ({size},)")
+            w_sum = w.sum()
+            action_mse = (per_sample_act * w).sum() / w_sum if w_sum.item() > 0.0 else (per_sample_act.sum() * 0.0)
+            action_unmasked_mse = per_sample_act.detach().mean()
+            action_mask_sum = w_sum.detach()
+        else:
+            action_mse = per_sample_act.mean()
+            action_unmasked_mse = action_mse.detach()
+            action_mask_sum = torch.tensor(float(size), device=per_sample_act.device, dtype=per_sample_act.dtype)
 
         eff_alpha = 0.0 if self.roi_mode == "uniform" else self.roi_alpha
         term_uniform = self.base.loss_lambda_video * l_uniform
@@ -215,6 +228,8 @@ class E23Slow(E21Slow):
             "task_bg_err_count": task_bg_err_count.detach(),
             "roi_weight_mean": m_k.detach().mean(),
             "action_mse": action_mse.detach(),
+            "action_unmasked_mse": action_unmasked_mse,
+            "action_mask_sum": action_mask_sum,
             "arm_mask_available": torch.tensor(arm_mask is not None, device=main_err.device),
             "arm_err_sum": (main_err[arm_mask].sum() if (arm_mask is not None and arm_mask.any()) else main_err.new_zeros(())).detach(),
             "arm_mask_count": (arm_mask.sum().to(dtype=main_err.dtype) if arm_mask is not None else main_err.new_zeros(())).detach(),
