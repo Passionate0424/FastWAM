@@ -745,7 +745,13 @@ class E023Official1800Dataset(Dataset):
         history = latents[(slot - self.history_offsets).clamp_min(0)].transpose(0, 1)
         future = latents[slot + 1:slot + 1 + FUTURE_SLOTS].transpose(0, 1)
 
-        raw_action = actions[step:step + ACTION_HORIZON]
+        # 官方 Parquet 第 t 行存 (obs_after[t], a[t])，a[t] 已在 obs_after[t] 之前执行完毕；
+        # 与 E023SlowDataset 的 next_actions[step:step+16] 统一，从 obs_after[step] 出发的下一步动作是 actions[step+1:step+1+16]。
+        if step + 1 + ACTION_HORIZON > actions.shape[0]:
+            raise IndexError(
+                f"official window step={step} 越界：需要 {step + 1 + ACTION_HORIZON} <= T={actions.shape[0]}"
+            )
+        raw_action = actions[step + 1:step + 1 + ACTION_HORIZON]
         if raw_action.shape != (ACTION_HORIZON, 7):
             raise RuntimeError(f"窗口动作形状异常：{raw_action.shape}")
         action_norm = self.action_normalizer.forward(raw_action).clamp(-1.0, 1.0)
