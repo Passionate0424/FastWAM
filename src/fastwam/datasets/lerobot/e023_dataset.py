@@ -691,9 +691,10 @@ class E023Official1800Dataset(Dataset):
             raise ValueError(f"{e['data_path']} 形状异常：actions={actions.shape}, states={states.shape}")
         if not torch.isfinite(actions).all() or not torch.isfinite(states).all():
             raise ValueError(f"{e['data_path']} 存在非有限动作或本体状态。")
-        uniq_grip = torch.unique(actions[:, 6])
-        if not torch.isin(uniq_grip, torch.tensor([0.0, 1.0], dtype=actions.dtype)).all():
-            raise ValueError(f"{e['data_path']} 夹爪取值非法（期望 0/1）：{uniq_grip}")
+        if (actions[:, 6] < 0.0).any() or (actions[:, 6] > 1.0).any():
+            raise ValueError(
+                f"{e['data_path']} 夹爪取值越界（期望 [0, 1]）：min={actions[:, 6].min().item():.4f}, max={actions[:, 6].max().item():.4f}"
+            )
         enc = torch.load(e["lat0"], map_location="cpu", weights_only=True, mmap=True)
         expected = torch.arange(SLOT_STRIDE, T, SLOT_STRIDE)
         if enc["num_frames"] != T or not torch.equal(enc["frame_indices"], expected):
