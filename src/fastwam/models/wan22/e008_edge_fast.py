@@ -116,11 +116,22 @@ class Micro1DDiTFlowHead(nn.Module):
 class E008EdgeFast(nn.Module):
     """E008 阶段 3 边缘 GPU（<= 32 MB）快环：预训练 ResNet-18（去 maxpool）+ 2 层 Cross-Attention。"""
 
-    def __init__(self, group: str, pretrained: bool = True):
+    def __init__(
+        self,
+        group: str,
+        pretrained: bool = True,
+        *,
+        use_gain_head: bool = False,
+        use_hist_proj: bool = False,
+        hist_dim: int = 26,
+    ):
         super().__init__()
         if group not in ("E1", "E2"):
             raise ValueError(f"E008 阶段 3 仅支持 E1 与 E2，收到：{group}")
         self.group = group
+        self.use_gain_head = bool(use_gain_head)
+        self.use_hist_proj = bool(use_hist_proj)
+        self.hist_dim = int(hist_dim)
 
         self.register_buffer("coord_112", _make_coord_grid(112, 112))
         self.register_buffer("coord_14x13", _make_coord_grid(14, 13))
@@ -169,7 +180,40 @@ class E008EdgeFast(nn.Module):
             self.pose_head = None
             self.flow_head = Micro1DDiTFlowHead(d_model=256, chunk_len=4)
 
-    def encode_context(self, wrist_curr, wrist_prev, proprio, proprio_vel, base_action, offset, reference, residual):
+        if self.use_hist_proj:
+            self.hist_proj = nn.Linear(self.hist_dim, 256)
+            nn.init.zeros_(self.hist_proj.weight)
+            nn.init.zeros_(self.hist_proj.bias)
+        else:
+            self.hist_proj = None
+
+        if self.use_gain_head:
+            # 输入：[cond (256), chunk_offset sin/cos (4), score_main_norm (1), score_wrist_norm (1)]
+            # 不含手写阈值公式，阶段 4 RL 可自由学习非线性门控与方向组合。
+            self.gain_head = nn.Sequential(
+                nn.Linear(256 + 4 + 2, 64),
+                nn.SiLU(inplace=True),
+                nn.Linear(64, 1),
+            )
+            nn.init.zeros_(self.gain_head[2].bias)
+        else:
+            self.gain_head = None
+
+    def encode_gain(self, cond: torch.Tensor, offset: torch.Tensor, score_main: torch.Tensor, score_wrist: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """返回 (gain_alpha ∈ (0,1), gain_logit)，形状均为 (B,)。"""
+        if self.gain_head is None:
+            ones = torch.ones((cond.shape[0],), device=cond.device, dtype=cond.dtype)
+            return ones, torch.full_like(ones, 10.0)
+        dtype = cond.dtype
+        off_enc = encode_chunk_offset(offset).to(device=cond.device, dtype=dtype)
+        sm = score_main.to(device=cond.device, dtype=dtype).clamp(0.0, 20.0) / 5.0 - 1.0
+        sw = score_wrist.to(device=cond.device, dtype=dtype).clamp(0.0, 20.0) / 5.0 - 1.0
+        gain_in = torch.cat((cond, off_enc, sm.unsqueeze(-1), sw.unsqueeze(-1)), dim=-1)
+        logit = self.gain_head(gain_in).squeeze(-1)
+        return torch.sigmoid(logit), logit
+
+    def encode_context(self, wrist_curr, wrist_prev, proprio, proprio_vel, base_action, offset, reference, residual,
+                       hist_feat=None):
         dtype = self.wrist_proj.weight.dtype
         b = wrist_curr.shape[0]
         mean = self.im_mean.to(dtype=dtype)
@@ -193,27 +237,46 @@ class E008EdgeFast(nn.Module):
             base_action.to(dtype=dtype),
             off_enc,
         ), dim=-1)
-        q = self.lowdim_proj(lowdim).unsqueeze(1)  # (B, 1, 256)
+        q_vec = self.lowdim_proj(lowdim)
+        if self.hist_proj is not None and hist_feat is not None:
+            q_vec = q_vec + self.hist_proj(hist_feat.to(device=q_vec.device, dtype=dtype))
+        q = q_vec.unsqueeze(1)  # (B, 1, 256)
         for block in self.cross_blocks:
             q = block(q, kv)
         return self.cond_norm(q[:, 0])
 
     def forward(self, wrist_curr, wrist_prev, proprio, proprio_vel, base_action, offset, reference, residual,
-                base_chunk=None):
-        cond = self.encode_context(wrist_curr, wrist_prev, proprio, proprio_vel, base_action, offset, reference, residual)
+                base_chunk=None, score_main=None, score_wrist=None, hist_feat=None):
+        cond = self.encode_context(
+            wrist_curr, wrist_prev, proprio, proprio_vel, base_action, offset, reference, residual,
+            hist_feat=hist_feat,
+        )
         grip_delta = self.grip_head(cond)
         if self.group == "E1":
-            return self.pose_head(cond), grip_delta
+            pose_out = self.pose_head(cond)
+            if self.use_gain_head and score_main is not None and score_wrist is not None:
+                alpha, _ = self.encode_gain(cond, offset, score_main, score_wrist)
+                pose_out = pose_out * alpha.unsqueeze(-1)
+            return pose_out, grip_delta
         if base_chunk is None:
             raise ValueError("E8.E2 推理需要提供 (B, 4, 7) 的 base_chunk。")
         pose_chunk = self.flow_head.sample_2step(base_chunk.to(dtype=cond.dtype), cond)
+        if self.use_gain_head and score_main is not None and score_wrist is not None:
+            alpha, _ = self.encode_gain(cond, offset, score_main, score_wrist)
+            pose_chunk = pose_chunk * alpha.view(-1, 1, 1)
         return pose_chunk, grip_delta
 
 
 @torch.inference_mode()
 def audit_edge_bytes(model: E008EdgeFast, device="cuda"):
     """按 BF16 实测边缘 GPU 权重 + 缓冲 + 单步峰值激活 + 状态缓存总字节数（目标 <= 32 MB）。"""
-    bf16_model = E008EdgeFast(model.group, pretrained=False).to(device=device, dtype=torch.bfloat16).eval()
+    bf16_model = E008EdgeFast(
+        model.group,
+        pretrained=False,
+        use_gain_head=model.use_gain_head,
+        use_hist_proj=model.use_hist_proj,
+        hist_dim=model.hist_dim,
+    ).to(device=device, dtype=torch.bfloat16).eval()
     bf16_model.load_state_dict({
         k: (v.detach().to(device=device, dtype=torch.bfloat16) if v.is_floating_point() else v.detach().to(device=device))
         for k, v in model.state_dict().items()
@@ -241,12 +304,20 @@ def audit_edge_bytes(model: E008EdgeFast, device="cuda"):
         ac = torch.zeros((1, 4, 7), dtype=torch.float32, device=device)
         o = torch.zeros((1,), dtype=torch.long, device=device)
         z = torch.zeros((1, 48, 14, 13), dtype=torch.bfloat16, device=device)
-        bf16_model(w, w, p, p, a, o, z, z, base_chunk=ac if model.group == "E2" else None)
+        sm = torch.zeros((1,), dtype=torch.float32, device=device) if model.use_gain_head else None
+        sw = torch.zeros((1,), dtype=torch.float32, device=device) if model.use_gain_head else None
+        hf = torch.zeros((1, model.hist_dim), dtype=torch.float32, device=device) if model.use_hist_proj else None
+        bf16_model(w, w, p, p, a, o, z, z, base_chunk=ac if model.group == "E2" else None,
+                   score_main=sm, score_wrist=sw, hist_feat=hf)
     finally:
         for h in handles:
             h.remove()
 
     state_cache_bytes = (3 * 112 * 112) + (8 * 4) + (2 * 48 * 14 * 13 * 2)
+    if model.use_hist_proj:
+        state_cache_bytes += model.hist_dim * 4
+    if model.use_gain_head:
+        state_cache_bytes += 2 * 4
     total_bytes = weight_bytes + buffer_bytes + peak_act + state_cache_bytes
     return dict(
         weight_bytes=weight_bytes,
