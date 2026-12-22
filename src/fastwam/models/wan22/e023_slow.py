@@ -197,6 +197,7 @@ class E23Slow(E21Slow):
         endpoint_only: bool = False,
         sampled: dict[str, torch.Tensor] | None = None,
         return_loss_terms: bool = False,
+        motion_norm_denom: float | None = None,
     ):
         device, dtype = self.base.device, self.base.torch_dtype
         history = batch["history"].to(device, dtype=dtype, non_blocking=True)
@@ -308,8 +309,9 @@ class E23Slow(E21Slow):
             pred_duv, prior_duv = self.motion_head(z_in, prior_f.detach(), uv224)
             huber = F.huber_loss(pred_duv, gt_duv, delta=self.motion_huber_delta, reduction="none").mean(dim=-1)
             m_cnt = m_valid.sum()
-            if m_cnt.item() > 0.0:
-                l_motion = (huber * m_valid).sum() / m_cnt
+            denom = float(motion_norm_denom) if motion_norm_denom is not None else float(m_cnt.item())
+            if m_cnt.item() > 0.0 and denom > 0.0:
+                l_motion = (huber * m_valid).sum() / denom
             else:
                 l_motion = pred_duv.sum() * 0.0
             term_motion = self.motion_loss_weight * l_motion
@@ -325,9 +327,13 @@ class E23Slow(E21Slow):
                 surf_p_l2_sum = (prior_l2 * surf_m).sum()
                 surf_cnt = surf_m.sum()
 
-        total_loss = video_loss + term_action + term_motion
+        non_motion_loss = video_loss + term_action
+        total_loss = non_motion_loss + term_motion
 
         metrics = {
+            "non_motion_loss": non_motion_loss.detach(),
+            "non_motion_loss_tensor": non_motion_loss,
+            "motion_term_exact": term_motion,
             "video_loss": video_loss.detach(),
             "action_loss": term_action.detach(),
             "motion_loss": term_motion.detach(),

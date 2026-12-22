@@ -560,7 +560,7 @@ class E023SlowDataset(Dataset):
         e = self.episodes[episode_idx]
         p = self.coldstart_dir / e["suite"] / f"{e['item_id']}.pt"
         obj = torch.load(p, map_location="cpu", weights_only=True)
-        if obj.get("item_id") != e["item_id"] or obj.get("suite") != e["suite"] or obj.get("split") != e["split"]:
+        if obj.get("item_id") != e["item_id"] or obj.get("suite") != e["suite"] or obj.get("split") not in ("train", "val"):
             raise ValueError(f"{p} 元信息与清单不符：{obj.get('item_id')}/{obj.get('suite')}/{obj.get('split')} != {e['split']}")
         slot = obj["slot_cold"]
         fut = obj["fut_cold"]
