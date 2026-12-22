@@ -100,6 +100,14 @@ class Micro1DDiTFlowHead(nn.Module):
             h = block(h, c)
         return self.out_proj(self.out_norm(h))
 
+    def sample_1step(self, base_chunk: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        b = base_chunk.shape[0]
+        dtype = cond.dtype
+        z = torch.zeros((b, self.chunk_len, 6), device=cond.device, dtype=dtype)
+        t0 = torch.zeros((b,), device=cond.device, dtype=dtype)
+        v0 = self.predict_velocity(z, t0, base_chunk, cond)
+        return v0 * POSE_FM_SCALE
+
     def sample_2step(self, base_chunk: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         b = base_chunk.shape[0]
         dtype = cond.dtype
@@ -279,13 +287,17 @@ class E008EdgeFast(nn.Module):
             q = block(q, kv)
         return self.cond_norm(q[:, 0])
 
-    def predict_pose_chunk(self, base_chunk: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        """统一输出 (B, 4, 6) 门控前位姿修正（兼容 flow 与 det_mlp 动作头）。"""
+    def predict_pose_chunk(self, base_chunk: torch.Tensor, cond: torch.Tensor, flow_steps: int = 2) -> torch.Tensor:
+        """统一输出 (B, 4, 6) 门控前位姿修正（兼容 flow 与 det_mlp；flow 支持 1/2 步求解）。"""
         bc = base_chunk.to(device=cond.device, dtype=cond.dtype)
         if self.det_head is not None:
             return self.det_head(bc, cond)
         if self.flow_head is not None:
-            return self.flow_head.sample_2step(bc, cond)
+            if int(flow_steps) == 1:
+                return self.flow_head.sample_1step(bc, cond)
+            if int(flow_steps) == 2:
+                return self.flow_head.sample_2step(bc, cond)
+            raise ValueError(f"不支持的 flow_steps：{flow_steps}，仅支持 (1, 2)")
         raise RuntimeError(f"当前模型（group={self.group}, head_type={self.head_type}）缺少 4 步位姿动作头")
 
     def forward(self, wrist_curr, wrist_prev, proprio, proprio_vel, base_action, offset, reference, residual,
