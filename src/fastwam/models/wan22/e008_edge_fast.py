@@ -113,6 +113,30 @@ class Micro1DDiTFlowHead(nn.Module):
         return z * POSE_FM_SCALE
 
 
+class DetMLPActionHead(nn.Module):
+    """单次前向确定性 MLP 4 步短窗 6D 位姿头（替代 2 步欧拉流匹配头）。"""
+
+    def __init__(self, d_model: int = 256, chunk_len: int = 4, hidden_dim: int = 512):
+        super().__init__()
+        self.chunk_len = int(chunk_len)
+        in_dim = int(d_model) + self.chunk_len * 7
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.SiLU(inplace=True),
+            nn.Linear(hidden_dim, d_model),
+            nn.SiLU(inplace=True),
+            nn.Linear(d_model, self.chunk_len * 6),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, base_chunk: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        dtype = cond.dtype
+        bc_flat = base_chunk.to(device=cond.device, dtype=dtype).reshape(cond.shape[0], -1)
+        out = self.net(torch.cat((cond, bc_flat), dim=-1))
+        return out.view(cond.shape[0], self.chunk_len, 6) * POSE_FM_SCALE
+
+
 class E008EdgeFast(nn.Module):
     """E008 阶段 3 边缘 GPU（<= 32 MB）快环：预训练 ResNet-18（去 maxpool）+ 2 层 Cross-Attention。"""
 
@@ -124,14 +148,18 @@ class E008EdgeFast(nn.Module):
         use_gain_head: bool = False,
         use_hist_proj: bool = False,
         hist_dim: int = 26,
+        head_type: str = "flow",
     ):
         super().__init__()
         if group not in ("E1", "E2"):
             raise ValueError(f"E008 阶段 3 仅支持 E1 与 E2，收到：{group}")
+        if head_type not in ("flow", "det_mlp"):
+            raise ValueError(f"不支持的 head_type：{head_type}，可选 ('flow', 'det_mlp')")
         self.group = group
         self.use_gain_head = bool(use_gain_head)
         self.use_hist_proj = bool(use_hist_proj)
         self.hist_dim = int(hist_dim)
+        self.head_type = str(head_type)
 
         self.register_buffer("coord_112", _make_coord_grid(112, 112))
         self.register_buffer("coord_14x13", _make_coord_grid(14, 13))
@@ -176,9 +204,15 @@ class E008EdgeFast(nn.Module):
             nn.init.zeros_(self.pose_head.weight)
             nn.init.zeros_(self.pose_head.bias)
             self.flow_head = None
+            self.det_head = None
+        elif self.head_type == "det_mlp":
+            self.pose_head = None
+            self.flow_head = None
+            self.det_head = DetMLPActionHead(d_model=256, chunk_len=4)
         else:
             self.pose_head = None
             self.flow_head = Micro1DDiTFlowHead(d_model=256, chunk_len=4)
+            self.det_head = None
 
         if self.use_hist_proj:
             self.hist_proj = nn.Linear(self.hist_dim, 256)
@@ -245,6 +279,15 @@ class E008EdgeFast(nn.Module):
             q = block(q, kv)
         return self.cond_norm(q[:, 0])
 
+    def predict_pose_chunk(self, base_chunk: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        """统一输出 (B, 4, 6) 门控前位姿修正（兼容 flow 与 det_mlp 动作头）。"""
+        bc = base_chunk.to(device=cond.device, dtype=cond.dtype)
+        if self.det_head is not None:
+            return self.det_head(bc, cond)
+        if self.flow_head is not None:
+            return self.flow_head.sample_2step(bc, cond)
+        raise RuntimeError(f"当前模型（group={self.group}, head_type={self.head_type}）缺少 4 步位姿动作头")
+
     def forward(self, wrist_curr, wrist_prev, proprio, proprio_vel, base_action, offset, reference, residual,
                 base_chunk=None, score_main=None, score_wrist=None, hist_feat=None):
         cond = self.encode_context(
@@ -260,7 +303,7 @@ class E008EdgeFast(nn.Module):
             return pose_out, grip_delta
         if base_chunk is None:
             raise ValueError("E8.E2 推理需要提供 (B, 4, 7) 的 base_chunk。")
-        pose_chunk = self.flow_head.sample_2step(base_chunk.to(dtype=cond.dtype), cond)
+        pose_chunk = self.predict_pose_chunk(base_chunk, cond)
         if self.use_gain_head and score_main is not None and score_wrist is not None:
             alpha, _ = self.encode_gain(cond, offset, score_main, score_wrist)
             pose_chunk = pose_chunk * alpha.view(-1, 1, 1)
@@ -276,6 +319,7 @@ def audit_edge_bytes(model: E008EdgeFast, device="cuda"):
         use_gain_head=model.use_gain_head,
         use_hist_proj=model.use_hist_proj,
         hist_dim=model.hist_dim,
+        head_type=model.head_type,
     ).to(device=device, dtype=torch.bfloat16).eval()
     bf16_model.load_state_dict({
         k: (v.detach().to(device=device, dtype=torch.bfloat16) if v.is_floating_point() else v.detach().to(device=device))
