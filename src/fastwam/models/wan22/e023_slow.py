@@ -10,6 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 
@@ -39,8 +41,61 @@ def set_damped_acc_coeffs(encoder, scale: float, alphas: tuple[float, float, flo
     encoder.acc_coeff.copy_((float(scale) * al * 0.5 * ks * (ks + 1.0)).view(1, 4, 1, 1, 1))
 
 
+class FreeMotionDispHead(nn.Module):
+    """训练期自由运动段位移读出头（推理移除）。
+
+    解析先验由 14x14 原网格 prior_f * 10.0 在 (min(floor(u/16), 12), min(floor(v/16), 13)) 查表取得；
+    残差项由 4x4 学习特征 Z_k 经连续坐标双线性 grid_sample 拼接归一化 (u, v) 后经末层零初始化 2 层 MLP 预测。
+    """
+
+    def __init__(self, width: int, hidden_dim: int = 256):
+        super().__init__()
+        self.width = int(width)
+        self.net = nn.Sequential(
+            nn.Linear(self.width + 2, int(hidden_dim)),
+            nn.SiLU(),
+            nn.Linear(int(hidden_dim), 2),
+        )
+        nn.init.zeros_(self.net[2].weight)
+        nn.init.zeros_(self.net[2].bias)
+
+    def forward(
+        self,
+        z_4d: torch.Tensor,
+        prior_f: torch.Tensor,
+        uv224: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, n_slots, dim, h4, w4 = z_4d.shape
+        if n_slots != 4 or (h4, w4) != (4, 4) or dim != self.width:
+            raise ValueError(f"z_4d 形状异常：{tuple(z_4d.shape)}")
+        if uv224.ndim != 3 or uv224.shape[0] != bsz or uv224.shape[2] != 2:
+            raise ValueError(f"uv224 形状异常：{tuple(uv224.shape)}")
+        n_obj = uv224.shape[1]
+        uv = uv224.float()
+
+        # 14x14 原网格精确查表（单位还原为 224px 像素位移）
+        cx = torch.floor(uv[..., 0] / 16.0).clamp(0.0, 12.0).long()  # (B, N)
+        cy = torch.floor(uv[..., 1] / 16.0).clamp(0.0, 13.0).long()  # (B, N)
+        b_idx = torch.arange(bsz, device=z_4d.device).unsqueeze(1).expand(bsz, n_obj)
+        prior_px = prior_f.float() * 10.0  # (B, 4, 2, 14, 14)
+        prior_duv = prior_px[b_idx, :, :, cy, cx]  # (B, N, 4, 2)
+
+        # 4x4 特征图连续坐标双线性插值（align_corners=False）
+        gx = (uv[..., 0] / 224.0) * 2.0 - 1.0
+        gy = (uv[..., 1] / 224.0) * 2.0 - 1.0
+        grid = torch.stack((gx, gy), dim=-1).clamp(-1.0, 1.0).unsqueeze(2)  # (B, N, 1, 2)
+        grid_rep = grid.unsqueeze(1).expand(bsz, n_slots, n_obj, 1, 2).reshape(bsz * n_slots, n_obj, 1, 2)
+        z_rep = z_4d.float().reshape(bsz * n_slots, dim, h4, w4)
+        sampled = F.grid_sample(z_rep, grid_rep, mode="bilinear", padding_mode="border", align_corners=False)
+        sampled = sampled.squeeze(-1).permute(0, 2, 1).reshape(bsz, n_slots, n_obj, dim).permute(0, 2, 1, 3)  # (B, N, 4, D)
+        coord_feat = torch.stack((gx, gy), dim=-1).clamp(-1.0, 1.0).unsqueeze(2).expand(bsz, n_obj, n_slots, 2)
+        mlp_in = torch.cat((sampled, coord_feat), dim=-1).to(dtype=self.net[0].weight.dtype)
+        res_duv = self.net(mlp_in).float()  # (B, N, 4, 2)
+        return prior_duv + res_duv, prior_duv
+
+
 class E23Slow(E21Slow):
-    """复用 E21Slow 全部结构与冻结保护，支持 task_roi / uniform / exo_motion 三种公平对照损失。"""
+    """复用 E21Slow 全部结构与冻结保护，支持 task_roi / uniform / exo_motion 与可选训练期自由段位移读出头。"""
 
     def __init__(
         self,
@@ -55,6 +110,10 @@ class E23Slow(E21Slow):
         video_adapter_layers: int = E021_VIDEO_ADAPTER_LAYERS,
         delta_lora_rank: int = E021_DELTA_LORA_RANK,
         delta_lora_alpha: int = E021_DELTA_LORA_ALPHA,
+        motion_head_enabled: bool = False,
+        motion_loss_weight: float = 0.05,
+        motion_huber_delta: float = 4.0,
+        detach_motion_head: bool = False,
     ):
         if roi_mode not in ROI_MODES:
             raise ValueError(f"未知 roi_mode：{roi_mode}，可选 {ROI_MODES}")
@@ -71,6 +130,35 @@ class E23Slow(E21Slow):
         self.prior_scale = float(prior_scale)
         self.prior_alphas = tuple(float(x) for x in prior_alphas)
         set_damped_acc_coeffs(self.exo_encoder, self.prior_scale, self.prior_alphas)
+        self.motion_head_enabled = bool(motion_head_enabled)
+        self.motion_loss_weight = float(motion_loss_weight)
+        self.motion_huber_delta = float(motion_huber_delta)
+        self.detach_motion_head = bool(detach_motion_head)
+        if self.motion_head_enabled:
+            self.motion_head: FreeMotionDispHead | None = FreeMotionDispHead(width=self.exo_encoder.width)
+            self.motion_head_param_names: set[str] = {f"motion_head.{n}" for n, _ in self.motion_head.named_parameters()}
+        else:
+            self.motion_head = None
+            self.motion_head_param_names = set()
+
+    def export_motion_head_state_dict(self, master_params: dict[str, torch.Tensor] | None = None) -> dict[str, torch.Tensor]:
+        if self.motion_head is None:
+            return {}
+        out: dict[str, torch.Tensor] = {}
+        pmap = dict(self.named_parameters())
+        for k in sorted(self.motion_head_param_names):
+            if master_params is not None and k in master_params:
+                out[k] = master_params[k].detach().to(dtype=pmap[k].dtype).cpu().clone()
+            else:
+                out[k] = pmap[k].detach().cpu().clone()
+        return out
+
+    def load_motion_head_state_dict(self, state_dict: dict[str, torch.Tensor]) -> None:
+        if self.motion_head is None:
+            return
+        if set(state_dict.keys()) != self.motion_head_param_names:
+            raise RuntimeError(f"motion_head 权重键不匹配：{sorted(state_dict.keys())} != {sorted(self.motion_head_param_names)}")
+        self.load_state_dict(state_dict, strict=False)
 
     def _compute_roi_weights(
         self,
@@ -146,7 +234,7 @@ class E23Slow(E21Slow):
                 video_sched.add_noise(future, video_noise, tv).to(dtype=dtype),
             )
             noisy_action = torch.where(clean[..., None], action, action_sched.add_noise(action, action_noise, ta))
-            motion = self.encode_motion(exo_hist)
+            motion, z_4d, prior_f = self.exo_encoder.forward_with_aux(exo_hist)
             video = self._video_inputs(history, noisy_video, tv, context, context_mask)
             encoded_action = self._action_inputs(noisy_action, torch.where(clean, 0, ta[:, None]), context, context_mask)
             pred_video, pred_action = self._joint_exo(video, encoded_action, clean, motion)
@@ -204,11 +292,53 @@ class E23Slow(E21Slow):
         term_diff = self.base.loss_lambda_video * self.diff_weight * l_diff
         term_action = self.base.loss_lambda_action * action_mse
         video_loss = term_uniform + term_roi + term_diff
-        total_loss = video_loss + term_action
+
+        z_zero = main_err.new_zeros(())
+        l_motion = z_zero
+        term_motion = z_zero
+        m_cnt = z_zero
+        orig_l2_sum, orig_cnt, orig_p_l2_sum = z_zero, z_zero, z_zero
+        surf_l2_sum, surf_cnt, surf_p_l2_sum = z_zero, z_zero, z_zero
+        if (not zero_baseline) and (self.motion_head is not None) and ("motion_gt_mask" in batch):
+            uv224 = batch["motion_uv224"].to(device=device, non_blocking=True)
+            gt_duv = batch["motion_gt_duv"].to(device=device, dtype=torch.float32, non_blocking=True)
+            m_valid = batch["motion_gt_mask"].to(device=device, dtype=torch.float32, non_blocking=True)
+            ps_id = batch["motion_point_source"].to(device=device, dtype=torch.long, non_blocking=True)  # (B, N)
+            z_in = z_4d.detach() if self.detach_motion_head else z_4d
+            pred_duv, prior_duv = self.motion_head(z_in, prior_f.detach(), uv224)
+            huber = F.huber_loss(pred_duv, gt_duv, delta=self.motion_huber_delta, reduction="none").mean(dim=-1)
+            m_cnt = m_valid.sum()
+            if m_cnt.item() > 0.0:
+                l_motion = (huber * m_valid).sum() / m_cnt
+            else:
+                l_motion = pred_duv.sum() * 0.0
+            term_motion = self.motion_loss_weight * l_motion
+            with torch.no_grad():
+                pred_l2 = (pred_duv - gt_duv).norm(dim=-1)
+                prior_l2 = (prior_duv - gt_duv).norm(dim=-1)
+                orig_m = m_valid * (ps_id == 0).unsqueeze(-1).float()
+                surf_m = m_valid * (ps_id == 1).unsqueeze(-1).float()
+                orig_l2_sum = (pred_l2 * orig_m).sum()
+                orig_p_l2_sum = (prior_l2 * orig_m).sum()
+                orig_cnt = orig_m.sum()
+                surf_l2_sum = (pred_l2 * surf_m).sum()
+                surf_p_l2_sum = (prior_l2 * surf_m).sum()
+                surf_cnt = surf_m.sum()
+
+        total_loss = video_loss + term_action + term_motion
 
         metrics = {
             "video_loss": video_loss.detach(),
             "action_loss": term_action.detach(),
+            "motion_loss": term_motion.detach(),
+            "l_motion": l_motion.detach(),
+            "motion_mask_count": m_cnt.detach(),
+            "motion_orig_l2_sum": orig_l2_sum.detach(),
+            "motion_orig_prior_l2_sum": orig_p_l2_sum.detach(),
+            "motion_orig_count": orig_cnt.detach(),
+            "motion_surf_l2_sum": surf_l2_sum.detach(),
+            "motion_surf_prior_l2_sum": surf_p_l2_sum.detach(),
+            "motion_surf_count": surf_cnt.detach(),
             "video_mse": l_uniform.detach(),
             "full_canvas_mse": sq_err.detach().mean(),
             "l_uniform": l_uniform.detach(),
@@ -236,12 +366,15 @@ class E23Slow(E21Slow):
             "arm_roi_weight_max": (m_k[arm_mask].max() if (arm_mask is not None and arm_mask.any()) else m_k.new_zeros(())).detach(),
         }
         if return_loss_terms:
-            metrics["_terms"] = {
+            terms = {
                 "uniform": term_uniform,
                 "roi": term_roi,
                 "diff": term_diff,
                 "action": term_action,
             }
+            if self.motion_head is not None:
+                terms["motion"] = term_motion
+            metrics["_terms"] = terms
         return total_loss, metrics
 
 
@@ -256,6 +389,10 @@ def load_e23_slow(
     diff_weight: float = 0.5,
     prior_scale: float = UNIFIED_224PX_SCALE,
     prior_alphas: tuple[float, float, float, float] = UNIFIED_224PX_ALPHAS,
+    motion_head_enabled: bool = False,
+    motion_loss_weight: float = 0.05,
+    motion_huber_delta: float = 4.0,
+    detach_motion_head: bool = False,
     text_encoder: bool = False,
 ) -> E23Slow:
     Path(stats_path).resolve(strict=True)
@@ -277,6 +414,10 @@ def load_e23_slow(
         prior_scale=prior_scale,
         prior_alphas=prior_alphas,
         video_time_mode="tv1000",
+        motion_head_enabled=motion_head_enabled,
+        motion_loss_weight=motion_loss_weight,
+        motion_huber_delta=motion_huber_delta,
+        detach_motion_head=detach_motion_head,
     ).to(base.device, dtype=base.torch_dtype)
     model.load_e8a0_weights(e8a0_checkpoint)
     return model

@@ -118,7 +118,7 @@ def _validate_row_schema_and_paths(
             raise FileNotFoundError(f"{row['item_id']} 缺少 {key_name}：{req}")
 
     in_bodypos_fix = roi_path.resolve().parent == bodypos_dir_resolved
-    if bool(row["roi_fixed_body_pos"]) != in_bodypos_fix:
+    if row.get("roi_source") != "p2v3_replay" and bool(row["roi_fixed_body_pos"]) != in_bodypos_fix:
         raise ValueError(
             f"{row['item_id']} 的 roi_fixed_body_pos={row['roi_fixed_body_pos']} "
             f"与 roi_path={roi_path} 不一致（期望位于 {bodypos_dir_resolved}）。"
@@ -302,6 +302,80 @@ def pool_task_roi_to_14x13_cold(masks_56: np.ndarray) -> torch.Tensor:
     return pooled[:, :, :13].clamp(0.0, 1.0)
 
 
+POINT_SOURCE_TO_ID = {
+    "body_origin": 0,
+    "surface_dt_center": 1,
+}
+
+
+def load_motion_gt_index(
+    motion_gt_pt: Path,
+    max_objects: int = 4,
+) -> tuple[dict[tuple[str, int], list[tuple[np.ndarray, np.ndarray, np.ndarray, int]]], dict[str, Any]]:
+    """加载多物体全 4 相位自由段位移 GT，按 (item_id, step) -> 物体列表索引（严禁单值覆盖）。"""
+    resolved = Path(motion_gt_pt).resolve(strict=True)
+    gt = torch.load(resolved, map_location="cpu", weights_only=False)
+    gt_duv = gt["gt_duv"].numpy().astype(np.float32)  # (M, 4, 2)
+    gt_mask = gt["gt_mask"].numpy().astype(np.float32)  # (M, 4)
+    meta = gt["meta"]
+    index: dict[tuple[str, int], list[tuple[np.ndarray, np.ndarray, np.ndarray, int]]] = {}
+    max_seen = 0
+    by_ps: Counter[str] = Counter()
+    valid_slots = 0
+    for i, m in enumerate(meta):
+        key = (str(m["item_id"]), int(m["step"]))
+        uv = np.asarray(m["anchor_uv224"], dtype=np.float32)
+        ps_name = str(m["point_source"])
+        if ps_name not in POINT_SOURCE_TO_ID:
+            raise ValueError(f"未知 point_source={ps_name!r}，允许：{sorted(POINT_SOURCE_TO_ID)}")
+        ps_id = POINT_SOURCE_TO_ID[ps_name]
+        lst = index.setdefault(key, [])
+        lst.append((uv, gt_duv[i], gt_mask[i], ps_id))
+        if len(lst) > max_seen:
+            max_seen = len(lst)
+        by_ps[ps_name] += 1
+        valid_slots += int(gt_mask[i].sum())
+    if max_seen > int(max_objects):
+        raise ValueError(f"同一 (item_id, step) 最大物体数 {max_seen} > motion_max_objects={max_objects}")
+    summary = {
+        "path": str(resolved),
+        "rows": len(meta),
+        "unique_item_steps": len(index),
+        "max_objects_per_step": max_seen,
+        "max_objects_cap": int(max_objects),
+        "valid_slots_total": valid_slots,
+        "by_point_source": dict(sorted(by_ps.items())),
+    }
+    return index, summary
+
+
+def make_empty_motion_targets(max_objects: int) -> dict[str, torch.Tensor]:
+    n = int(max_objects)
+    return {
+        "motion_uv224": torch.zeros((n, 2), dtype=torch.float32),
+        "motion_gt_duv": torch.zeros((n, FUTURE_SLOTS, 2), dtype=torch.float32),
+        "motion_gt_mask": torch.zeros((n, FUTURE_SLOTS), dtype=torch.float32),
+        "motion_point_source": torch.full((n,), -1, dtype=torch.long),
+    }
+
+
+def pack_motion_targets(
+    entries: list[tuple[np.ndarray, np.ndarray, np.ndarray, int]] | None,
+    max_objects: int,
+) -> dict[str, torch.Tensor]:
+    out = make_empty_motion_targets(max_objects)
+    if not entries:
+        return out
+    if len(entries) > int(max_objects):
+        raise ValueError(f"物体列表长度 {len(entries)} > motion_max_objects={max_objects}")
+    for j, (uv, duv, m, ps_id) in enumerate(entries):
+        out["motion_uv224"][j] = torch.from_numpy(uv)
+        out["motion_gt_duv"][j] = torch.from_numpy(duv)
+        out["motion_gt_mask"][j] = torch.from_numpy(m)
+        out["motion_point_source"][j] = int(ps_id)
+    return out
+
+
 class E023SlowDataset(Dataset):
     """E023 慢环训练/验证数据集：严格按 split_v1 JSONL 真实路径读取，保留全部样本与原有权重。"""
 
@@ -322,6 +396,8 @@ class E023SlowDataset(Dataset):
         expected_f1_status: str = F1_STATUS_ORIGINAL_E022,
         coldstart_dir: Path | None = None,
         mask_action_loss: bool = False,
+        motion_gt_pt: Path | None = None,
+        motion_max_objects: int = 4,
     ):
         if sample_stride not in (1, SLOT_STRIDE):
             raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
@@ -338,6 +414,14 @@ class E023SlowDataset(Dataset):
         self.expected_f1_status = str(expected_f1_status)
         self.coldstart_dir = Path(coldstart_dir).resolve(strict=True) if coldstart_dir is not None else None
         self.mask_action_loss = bool(mask_action_loss)
+        self.motion_max_objects = int(motion_max_objects)
+        if motion_gt_pt is not None:
+            self.motion_gt_index, self.motion_gt_summary = load_motion_gt_index(
+                Path(motion_gt_pt), max_objects=self.motion_max_objects
+            )
+        else:
+            self.motion_gt_index = None
+            self.motion_gt_summary = None
 
         self.episodes, self.split_audit = load_split_v1_rows(
             self.train_jsonl,
@@ -523,6 +607,7 @@ class E023SlowDataset(Dataset):
             "action_loss_mask": torch.tensor(1.0, dtype=torch.float32),
             "episode_index": episode_idx,
             "control_step": 0,
+            **(make_empty_motion_targets(self.motion_max_objects) if self.motion_gt_index is not None else {}),
         }
 
     def __getitem__(self, index: int) -> dict[str, Any]:
@@ -554,6 +639,11 @@ class E023SlowDataset(Dataset):
 
         task_roi_fut = pool_task_roi_to_14x13(npz["masks"], step)
         context, context_mask = self._load_context(npz["language"])
+        mot = (
+            pack_motion_targets(self.motion_gt_index.get((self.episodes[episode_idx]["item_id"], step)), self.motion_max_objects)
+            if self.motion_gt_index is not None
+            else {}
+        )
 
         return {
             "history": history,
@@ -572,6 +662,7 @@ class E023SlowDataset(Dataset):
             "action_loss_mask": torch.tensor(0.0 if self.mask_action_loss else 1.0, dtype=torch.float32),
             "episode_index": episode_idx,
             "control_step": step,
+            **mot,
         }
 
 
@@ -592,6 +683,8 @@ class E023Official1800Dataset(Dataset):
         require_flow_provenance: bool = False,
         expected_f1_checkpoint: Path | None = None,
         expected_f1_status: str = F1_STATUS_ORIGINAL_E022,
+        include_empty_motion: bool = False,
+        motion_max_objects: int = 4,
     ):
         if sample_stride not in (1, SLOT_STRIDE):
             raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
@@ -607,6 +700,8 @@ class E023Official1800Dataset(Dataset):
         self.require_flow_provenance = bool(require_flow_provenance)
         self.expected_f1_checkpoint = Path(expected_f1_checkpoint).resolve() if expected_f1_checkpoint is not None else None
         self.expected_f1_status = str(expected_f1_status)
+        self.include_empty_motion = bool(include_empty_motion)
+        self.motion_max_objects = int(motion_max_objects)
 
         self.episodes: list[dict[str, Any]] = []
         self.ends: list[int] = []
@@ -785,4 +880,5 @@ class E023Official1800Dataset(Dataset):
             "action_loss_mask": torch.tensor(1.0, dtype=torch.float32),
             "episode_index": episode_idx,
             "control_step": step,
+            **(make_empty_motion_targets(self.motion_max_objects) if self.include_empty_motion else {}),
         }

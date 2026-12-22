@@ -128,7 +128,7 @@ class ExoDampedAccEncoder(nn.Module):
         prior = (self.vel_coeff * d_t + self.acc_coeff * acc) * 0.1  # (B, 4, 2, 14, 14)
         return prior.masked_fill(self.seam, 0.0)
 
-    def forward(self, exo_hist: torch.Tensor) -> torch.Tensor:
+    def forward_with_aux(self, exo_hist: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if exo_hist.ndim != 5 or exo_hist.shape[1:3] != (self.num_slots, 2) or exo_hist.shape[3:] != (14, 14):
             raise ValueError(f"exo_hist 应为 (B, {self.num_slots}, 2, 14, 14)，实得 {tuple(exo_hist.shape)}")
         bsz = exo_hist.shape[0]
@@ -158,9 +158,13 @@ class ExoDampedAccEncoder(nn.Module):
         p_tok = p_feat.flatten(2).transpose(1, 2).reshape(bsz, self.future_slots, 16, self.width)
         p_tok = p_tok + self.prior_spatial_pos + self.prior_horizon_pos
 
-        # 3. 解析先验表征 + 跨槽非线性残差 -> (B, 64, D)
+        # 3. 解析先验表征 + 跨槽非线性残差 -> (B, 64, D) 与辅助读出特征 (B, 4, D, 4, 4)
         fused = p_tok + res_tok
-        return fused.reshape(bsz, self.future_slots * 16, self.width)
+        fused_4d = fused.permute(0, 1, 3, 2).reshape(bsz, self.future_slots, self.width, 4, 4)
+        return fused.reshape(bsz, self.future_slots * 16, self.width), fused_4d, prior_f
+
+    def forward(self, exo_hist: torch.Tensor) -> torch.Tensor:
+        return self.forward_with_aux(exo_hist)[0]
 
 
 class E21Slow(E018Slow):
