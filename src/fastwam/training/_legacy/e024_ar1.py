@@ -55,17 +55,18 @@ def ar1_sequence_log_prob(
     """
     if delta_raw.shape != mu.shape or delta_raw.ndim != 3 or delta_raw.shape[-1] != 6:
         raise ValueError(f"期望形状 (B, K, 6)，实得 delta_raw={delta_raw.shape}, mu={mu.shape}")
-    sig_np = _sigma_vec(sigma)
-    s2_0 = torch.from_numpy(sig_np ** 2).to(device=delta_raw.device, dtype=torch.float32)  # (6,)
+    sig_np = _sigma_vec(sigma).astype(np.float64)
+    s2_0 = torch.from_numpy(sig_np ** 2).to(device=delta_raw.device, dtype=torch.float64)  # (6,)
     b = float(beta)
     if not (0.0 <= b < 1.0):
         raise ValueError(f"beta 必须落在 [0, 1)，实得 {beta}")
 
-    diff = (delta_raw - mu).float()  # (B, K, 6)
+    # 小 sigma（如 0.015）下整窗 log_prob 量级约 110，统一在 float64 中累加避免 float32 末位舍入与相减抵消
+    diff = delta_raw.to(dtype=torch.float64) - mu.to(dtype=torch.float64)  # (B, K, 6)
     const = -0.5 * 6.0 * math.log(2.0 * math.pi)
     lp0 = const - 0.5 * torch.log(s2_0).sum() - 0.5 * ((diff[:, 0] ** 2) / s2_0).sum(dim=-1)  # (B,)
     if valid_mask is not None:
-        lp0 = lp0 * valid_mask[:, 0].float()
+        lp0 = lp0 * valid_mask[:, 0].to(dtype=torch.float64)
 
     if delta_raw.shape[1] == 1:
         return lp0
@@ -75,7 +76,7 @@ def ar1_sequence_log_prob(
     lpk = const - 0.5 * torch.log(s2_k).sum() - 0.5 * ((innov ** 2) / s2_k).sum(dim=-1)  # (B, K-1)
     if valid_mask is not None:
         # 仅当 k-1 与 k 均有效时纳入条件步对数概率
-        pair_mask = (valid_mask[:, 1:] * valid_mask[:, :-1]).float()
+        pair_mask = (valid_mask[:, 1:] * valid_mask[:, :-1]).to(dtype=torch.float64)
         lpk = lpk * pair_mask
     return lp0 + lpk.sum(dim=-1)
 
@@ -142,3 +143,4 @@ def ppo_clip_surrogate(
         "log_ratio_raw_max": lr_max,
         "log_ratio_raw_abs_max": lr_abs_max,
     }
+
