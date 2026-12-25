@@ -20,17 +20,20 @@ from torch.func import functional_call
 
 
 class _DeployStepWrap(torch.nn.Module):
-    """对齐 serve_e019_policy.py:285-300 的单步前向（供 functional_call 注入 BF16 可微权重视图）。"""
+    """对齐 serve_dual_fast.py 的单步前向（供 functional_call 注入 BF16 可微权重视图，支持 flow_steps=1/2）。"""
 
-    def __init__(self, inner: E008EdgeFast):
+    def __init__(self, inner: E008EdgeFast, flow_steps: int = 2):
         super().__init__()
+        if int(flow_steps) not in (1, 2):
+            raise ValueError(f"flow_steps 仅支持 (1, 2)，收到：{flow_steps}")
         self.inner = inner
+        self.flow_steps = int(flow_steps)
 
     def forward(self, wc, wp, ns, pv, bc, off, ref, res, sm, sw, hf, *, context_only=False):
         cond = self.inner.encode_context(wc, wp, ns, pv, bc[:, 0], off, ref, res, hist_feat=hf)
         if context_only:
             return cond
-        u = self.inner.predict_pose_chunk(bc, cond, flow_steps=2)
+        u = self.inner.predict_pose_chunk(bc, cond, flow_steps=self.flow_steps)
         a, _ = self.inner.encode_gain(cond, off, sm, sw)
         g = self.inner.grip_head(cond)
         return u[:, 0] * a.unsqueeze(-1), u, g
@@ -113,15 +116,30 @@ def _atomic_json_save(obj: dict, path: Path) -> None:
     os.replace(tmp, path)
 
 
-def load_stage2_branches(summary_json: Path) -> list[dict]:
-    """从 branches_summary.json 加载全部带 ar1_window_inputs.npz 的有效 AR(1) 分支并计算同锚点对称优势。"""
+def load_stage2_branches(
+    summary_json: Path,
+    allowed_item_ids: set[str] | None = None,
+) -> list[dict]:
+    """从 branches_summary.json 加载全部带 ar1_window_inputs.npz 的有效 AR(1) 分支并计算同锚点对称优势。
+
+    当提供 allowed_item_ids（来自统一全 40 任务非评测清单与 SHA256）时，按清单成员资格校验；
+    否则保留旧 E024 的 task00-02 隔离校验。严格分离真实终局 ep_success 与短窗自举 bootstrap_value。
+    """
     data = json.loads(summary_json.read_text(encoding="utf-8"))
     samples: list[dict] = []
     for anc in data["anchors"]:
         sid = str(anc["item_id"])
-        if any(tok in sid for tok in ("_task00__", "_task01__", "_task02__")):
+        if allowed_item_ids is not None:
+            if sid not in allowed_item_ids:
+                raise RuntimeError(f"PPO 训练集包含非评测统一清单之外的条件：{sid}")
+        elif any(tok in sid for tok in ("_task00__", "_task01__", "_task02__")):
             raise RuntimeError(f"PPO 训练集混入盲测任务 task00-02：{sid}")
-        ref_succ = float(anc["ref_success"])
+        ref_val = anc.get("ref_success")
+        if ref_val is None:
+            ref_val = anc.get("ref_bootstrap_value")
+        if ref_val is None:
+            raise ValueError(f"锚点缺少 ref_success 或 ref_bootstrap_value：{sid}")
+        ref_succ = float(ref_val)
         phys = np.asarray(anc["s_phys_anchor"], dtype=np.float32) if anc.get("s_phys_anchor") is not None else None
         aligned = bool(anc.get("s_phys_anchor_after_handoff", False))
         weight = float(anc["w_nat"]) if aligned else 1.0
@@ -130,23 +148,32 @@ def load_stage2_branches(summary_json: Path) -> list[dict]:
         ar1_bs = [b for b in anc["branches"] if b["kind"] == "ar1" and b.get("window_inputs_path")]
         if not ar1_bs:
             continue
-        # 按 horizon 分组计算组内去均值/对称终局优势（同锚点相对 ref_success 与组均值）
+        # 按 horizon 分组计算组内去均值/对称优势（同锚点相对 ref 与组均值，严格区分真实终局与自举估值）
         for h in sorted({int(b["horizon"]) for b in ar1_bs}):
             grp = [b for b in ar1_bs if int(b["horizon"]) == h]
-            rs = np.array([float(b["success"]) for b in grp], dtype=np.float32)
-            # 仅当锚点内有正负差异或相对 ref_success 有差异时提供非零优势
-            mean_r = float(rs.mean())
+            rs_list = []
             for b in grp:
+                ep_s = b.get("ep_success", b.get("success"))
+                if ep_s is not None:
+                    rs_list.append(float(ep_s))
+                elif b.get("bootstrap_value") is not None:
+                    rs_list.append(float(b["bootstrap_value"]))
+                else:
+                    raise ValueError(f"分支缺少 ep_success 或 bootstrap_value：{sid}")
+            rs = np.array(rs_list, dtype=np.float32)
+            mean_r = float(rs.mean())
+            for b, r_val in zip(grp, rs_list):
                 win_p = Path(b["window_inputs_path"])
                 if not win_p.is_file():
                     raise FileNotFoundError(f"缺少 ar1_window_inputs.npz：{win_p}")
-                # 自然先验：败锚点救回给强正优势，赢锚点破坏给强负优势
-                r_val = float(b["success"])
                 adv = (r_val - ref_succ) + 0.5 * (r_val - mean_r)
+                is_full_terminal = b.get("ep_success", b.get("success")) is not None
                 with np.load(win_p, allow_pickle=False) as w:
                     valid_len = int(w["valid_len"])
-                    if valid_len < 1 or int(w["success"]) != int(round(r_val)):
-                        raise RuntimeError(f"窗口标签/长度异常：{win_p}")
+                    if valid_len < 1:
+                        raise RuntimeError(f"窗口长度异常：{win_p}")
+                    if is_full_terminal and int(w["success"]) != int(round(r_val)):
+                        raise RuntimeError(f"全终局窗口标签异常：{win_p}")
                     if aligned and not np.array_equal(w["s_phys"][0], phys):
                         raise ValueError(f"分叉首步物理状态和锚点不一致：{win_p}")
                     rec = {
@@ -157,6 +184,7 @@ def load_stage2_branches(summary_json: Path) -> list[dict]:
                         "valid_len": valid_len,
                         "ref_success": ref_succ,
                         "success": r_val,
+                        "is_full_terminal": is_full_terminal,
                         "adv": float(adv),
                         "s_phys_anchor": phys,
                         "s_phys_anchor_after_handoff": aligned,
