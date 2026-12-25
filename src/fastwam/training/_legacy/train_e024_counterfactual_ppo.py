@@ -210,13 +210,16 @@ def load_stage2_branches(
     return samples
 
 
-def load_win_protect_states(summary_json: Path) -> list[dict]:
+def load_win_protect_states(summary_json: Path, *, allowed_item_ids: set[str] | None = None) -> list[dict]:
     """提取全部重标 ref_success==1 锚点的无扰动 ref 分支，构成独立赢局均值保护池。"""
     data = json.loads(summary_json.read_text(encoding="utf-8"))
     out: list[dict] = []
     for anc in data["anchors"]:
         sid = str(anc["item_id"])
-        if any(tok in sid for tok in ("_task00__", "_task01__", "_task02__")):
+        if allowed_item_ids is not None:
+            if sid not in allowed_item_ids:
+                raise RuntimeError(f"赢局保护池混入统一非评测清单之外的条件：{sid}")
+        elif any(tok in sid for tok in ("_task00__", "_task01__", "_task02__")):
             raise RuntimeError(f"赢局保护池混入盲测任务 task00-02：{sid}")
         if int(anc["ref_success"]) != 1:
             continue
