@@ -8,6 +8,7 @@ import pyarrow.parquet as parquet
 import torch
 from torch.utils.data import Dataset
 
+from ...paths import DYNAMIC_STATS
 from .robot_video_dataset import DEFAULT_PROMPT
 from .utils.normalizer import LinearNormalizer, load_dataset_stats_from_json
 
@@ -16,7 +17,6 @@ SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 ACTION_HORIZON = 16
 SLOT_STRIDE = 4
 FUTURE_SLOTS = ACTION_HORIZON // SLOT_STRIDE
-DYNAMIC_STATS = Path(__file__).resolve().parents[7] / "weights/libero-dynamic/fastwam_joint/history_frame/dynamic_ft3000/dataset_stats.json"
 
 
 class E006Dataset(Dataset):

@@ -24,20 +24,23 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
+from ...paths import (
+    OFFICIAL_FASTWAM_ROOT as DEFAULT_OFFICIAL_ROOT,
+    OFFICIAL_FLOW14_ROOT as DEFAULT_OFFICIAL_FLOW14_ROOT,
+    OFFICIAL_LATENTS_ROOT as DEFAULT_OFFICIAL_LATENTS_ROOT,
+    OFFICIAL_TEXT_CACHE as DEFAULT_TEXT_ROOT,
+    SYNC_GT_1800_ROOT,
+)
 from .e006_dataset import ACTION_HORIZON, DYNAMIC_STATS, FUTURE_SLOTS, SLOT_STRIDE, SUITES
 from .e020_dataset import build_causal_3slot_exo
 from .robot_video_dataset import DEFAULT_PROMPT
 from .utils.normalizer import LinearNormalizer, load_dataset_stats_from_json
 
-DEFAULT_E023_RUN_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E023-forward-dynamic-collection"
+DEFAULT_E023_RUN_ROOT = SYNC_GT_1800_ROOT / "collection_root"
 DEFAULT_SPLIT_V1_DIR = DEFAULT_E023_RUN_ROOT / "sync_obs/split_v1"
 DEFAULT_TRAIN_JSONL = DEFAULT_SPLIT_V1_DIR / "train.jsonl"
 DEFAULT_VAL_JSONL = DEFAULT_SPLIT_V1_DIR / "val.jsonl"
 BODYPOS_FIX_ROI_DIR = DEFAULT_E023_RUN_ROOT / "sync_obs/bodypos_fix/roi"
-DEFAULT_TEXT_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E006-asymmetric-dual-loop/E6.0/text-cache"
-DEFAULT_OFFICIAL_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E006-asymmetric-dual-loop/data/fastwam_gripperfixed"
-DEFAULT_OFFICIAL_LATENTS_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E006-asymmetric-dual-loop/E6.0/latents"
-DEFAULT_OFFICIAL_FLOW14_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E023-flow14-official1800-orig-e022/flow_14"
 EXPECTED_NEW_F1_CONTRACT = {
     "suite_id": False,
     "flow_interval_steps": 4,
