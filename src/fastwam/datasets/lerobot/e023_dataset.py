@@ -62,6 +62,16 @@ ORIGINAL_E022_F1_ORIGIN = (
     "wumeng:E022-physical-gt-dataset/f1_gt_train_20261217_230723/best.pt "
     "(epoch=30, no_id, unretrained, bitwise equal to ictgpu E022 new_f1.pt)"
 )
+ORIGINAL_E022_F1_SHA256 = "887903be4a643863b7e64d14e13b41895e646fdbbfa60de7945654d7986089b3"
+
+
+@lru_cache(maxsize=16)
+def _cached_file_sha256(path_str: str) -> str:
+    h = hashlib.sha256()
+    with open(path_str, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 REQUIRED_ROW_KEYS = (
     "item_id",
@@ -174,10 +184,25 @@ def validate_flow14_provenance(
     if expected_f1_status == F1_STATUS_FIXED and prov.get("retrained") is False:
         raise ValueError(f"{path} 声明 {F1_STATUS_FIXED}，但 retrained=False，严禁冒用已重训状态。")
     got_ckpt = prov.get("f1_checkpoint")
-    if not got_ckpt or Path(got_ckpt).resolve() != Path(expected_f1_checkpoint).resolve():
-        raise ValueError(
-            f"{path} 的 f1_checkpoint={got_ckpt!r} 与期望 {str(Path(expected_f1_checkpoint).resolve())!r} 不一致。"
+    exp_resolved = Path(expected_f1_checkpoint).resolve()
+    exp_sha = _cached_file_sha256(str(exp_resolved))
+    got_sha = prov.get("f1_sha256")
+    if got_sha:
+        if got_sha != exp_sha:
+            raise ValueError(f"{path} 的 f1_sha256={got_sha!r} != 期望 {exp_sha!r}")
+    elif not got_ckpt or Path(got_ckpt).resolve() != exp_resolved:
+        # Cross-host ictgpu <-> wumeng match for verified E022 new_f1.pt when legacy cache lacks f1_sha256
+        cross_host_ok = (
+            expected_f1_status == F1_STATUS_ORIGINAL_E022
+            and prov.get("f1_origin") == ORIGINAL_E022_F1_ORIGIN
+            and bool(got_ckpt)
+            and Path(got_ckpt).name == exp_resolved.name == "new_f1.pt"
+            and exp_sha == ORIGINAL_E022_F1_SHA256
         )
+        if not cross_host_ok:
+            raise ValueError(
+                f"{path} 的 f1_checkpoint={got_ckpt!r} 与期望 {str(exp_resolved)!r} 不一致。"
+            )
     got_contract = prov.get("input_contract")
     if got_contract != EXPECTED_NEW_F1_CONTRACT:
         raise ValueError(f"{path} 的 input_contract={got_contract!r} != 期望 {EXPECTED_NEW_F1_CONTRACT!r}")
@@ -631,14 +656,20 @@ class E023SlowDataset(Dataset):
         proprio_raw = npz["proprio"][step]
         proprio_norm = self.state_normalizer.forward(proprio_raw)
 
-        exo_in = self._load_flow14(episode_idx)
-        exo_hist = build_causal_3slot_exo(exo_in, step)
-        max_idx = exo_in.shape[0] - 1
-        raw_fut = [step + SLOT_STRIDE * (k - 1) for k in range(1, FUTURE_SLOTS + 1)]
-        raw_fut_next = [step + SLOT_STRIDE * k for k in range(1, FUTURE_SLOTS + 1)]
-        exo_fut = exo_in[[min(max(i, 0), max_idx) for i in raw_fut]]
-        exo_fut_next = exo_in[[min(max(i, 0), max_idx) for i in raw_fut_next]]
-        exo_fut_next_valid = torch.tensor([0 <= i <= max_idx for i in raw_fut_next], dtype=torch.bool)
+        if self.load_exo:
+            exo_in = self._load_flow14(episode_idx)
+            exo_hist = build_causal_3slot_exo(exo_in, step)
+            max_idx = exo_in.shape[0] - 1
+            raw_fut = [step + SLOT_STRIDE * (k - 1) for k in range(1, FUTURE_SLOTS + 1)]
+            raw_fut_next = [step + SLOT_STRIDE * k for k in range(1, FUTURE_SLOTS + 1)]
+            exo_fut = exo_in[[min(max(i, 0), max_idx) for i in raw_fut]]
+            exo_fut_next = exo_in[[min(max(i, 0), max_idx) for i in raw_fut_next]]
+            exo_fut_next_valid = torch.tensor([0 <= i <= max_idx for i in raw_fut_next], dtype=torch.bool)
+        else:
+            exo_hist = torch.zeros((3, 2, 14, 14), dtype=torch.float16)
+            exo_fut = torch.zeros((FUTURE_SLOTS, 2, 14, 14), dtype=torch.float16)
+            exo_fut_next = torch.zeros((FUTURE_SLOTS, 2, 14, 14), dtype=torch.float16)
+            exo_fut_next_valid = torch.zeros((FUTURE_SLOTS,), dtype=torch.bool)
 
         task_roi_fut = pool_task_roi_to_14x13(npz["masks"], step)
         context, context_mask = self._load_context(npz["language"])
@@ -688,15 +719,19 @@ class E023Official1800Dataset(Dataset):
         expected_f1_status: str = F1_STATUS_ORIGINAL_E022,
         include_empty_motion: bool = False,
         motion_max_objects: int = 4,
+        load_exo: bool = True,
     ):
         if sample_stride not in (1, SLOT_STRIDE):
             raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
+        self.load_exo = bool(load_exo)
+        if require_flow_provenance and not self.load_exo:
+            require_flow_provenance = False
         if require_flow_provenance and expected_f1_checkpoint is None:
             raise ValueError("启用 require_flow_provenance=True 时必须显式指定 expected_f1_checkpoint。")
         self.dataset_root = Path(dataset_root).resolve(strict=True)
         self.latent_root = Path(latent_root).resolve(strict=True)
         self.phase_root = self.latent_root.parent / "latents_phases"
-        self.flow14_root = Path(flow14_root).resolve(strict=True)
+        self.flow14_root = Path(flow14_root).resolve(strict=True) if self.load_exo else Path(flow14_root)
         self.text_root = Path(text_root).resolve(strict=True)
         self.history_offsets = torch.tensor(history_offsets)
         self.sample_stride = int(sample_stride)
@@ -727,7 +762,8 @@ class E023Official1800Dataset(Dataset):
                 lat0 = self.latent_root / suite / f"episode_{ep_idx:06d}.pt"
                 latp = self.phase_root / suite / f"episode_{ep_idx:06d}.pt"
                 fl14 = self.flow14_root / suite / f"episode_{ep_idx:06d}.pt"
-                for key_name, req in (("data_path", data_path), ("lat0", lat0), ("fl14", fl14)):
+                reqs = (("data_path", data_path), ("lat0", lat0)) + ((("fl14", fl14),) if self.load_exo else ())
+                for key_name, req in reqs:
                     if not req.is_file():
                         raise FileNotFoundError(f"official {suite}/{ep_idx} 缺少 {key_name}：{req}")
                 if self.sample_stride == 1 and not latp.is_file():
@@ -856,14 +892,20 @@ class E023Official1800Dataset(Dataset):
         proprio_raw = states[step]
         proprio_norm = self.state_normalizer.forward(proprio_raw)
 
-        exo_in = self._load_flow14(episode_idx)
-        exo_hist = build_causal_3slot_exo(exo_in, step)
-        max_idx = exo_in.shape[0] - 1
-        raw_fut = [step + SLOT_STRIDE * (k - 1) for k in range(1, FUTURE_SLOTS + 1)]
-        raw_fut_next = [step + SLOT_STRIDE * k for k in range(1, FUTURE_SLOTS + 1)]
-        exo_fut = exo_in[[min(max(i, 0), max_idx) for i in raw_fut]]
-        exo_fut_next = exo_in[[min(max(i, 0), max_idx) for i in raw_fut_next]]
-        exo_fut_next_valid = torch.tensor([0 <= i <= max_idx for i in raw_fut_next], dtype=torch.bool)
+        if self.load_exo:
+            exo_in = self._load_flow14(episode_idx)
+            exo_hist = build_causal_3slot_exo(exo_in, step)
+            max_idx = exo_in.shape[0] - 1
+            raw_fut = [step + SLOT_STRIDE * (k - 1) for k in range(1, FUTURE_SLOTS + 1)]
+            raw_fut_next = [step + SLOT_STRIDE * k for k in range(1, FUTURE_SLOTS + 1)]
+            exo_fut = exo_in[[min(max(i, 0), max_idx) for i in raw_fut]]
+            exo_fut_next = exo_in[[min(max(i, 0), max_idx) for i in raw_fut_next]]
+            exo_fut_next_valid = torch.tensor([0 <= i <= max_idx for i in raw_fut_next], dtype=torch.bool)
+        else:
+            exo_hist = torch.zeros((3, 2, 14, 14), dtype=torch.float16)
+            exo_fut = torch.zeros((FUTURE_SLOTS, 2, 14, 14), dtype=torch.float16)
+            exo_fut_next = torch.zeros((FUTURE_SLOTS, 2, 14, 14), dtype=torch.float16)
+            exo_fut_next_valid = torch.zeros((FUTURE_SLOTS,), dtype=torch.bool)
 
         context, context_mask = self._load_context(self.episodes[episode_idx]["language"])
         return {
@@ -885,3 +927,275 @@ class E023Official1800Dataset(Dataset):
             "control_step": step,
             **(make_empty_motion_targets(self.motion_max_objects) if self.include_empty_motion else {}),
         }
+
+
+
+def pool_task_roi_unified_to_14x13(masks_all: np.ndarray, step: int) -> torch.Tensor:
+    """将统一时间轴 x[0..T] 的未来 4 槽任务目标掩码汇聚至 (4, 14, 13) 的 [0, 1] 权重。
+
+    masks_all: (T+1, N_obj, 56, 56) uint8，索引 0 为全零占位，索引 1..T 为 masks_after[0..T-1]。
+    对任意决策步 step in [0, T-16]，未来第 j 槽 (j=1..4) 覆盖索引 [step + 4*(j-1) + 1 .. step + 4*j]。
+    保留 /255 归一化、4x4 平均池化与裁去拼缝列 13，彻底消除 _cold 特判分支。
+    """
+    if masks_all.ndim != 4 or masks_all.shape[2:] != (56, 56):
+        raise ValueError(f"masks_all 形状应为 (T+1, N_obj, 56, 56)，实得 {masks_all.shape}")
+    N = masks_all.shape[0]  # T + 1
+    if step < 0 or step + ACTION_HORIZON >= N:
+        raise IndexError(f"step={step} 越界（需要 0 <= step 且 step + {ACTION_HORIZON} < N={N}）")
+    slots = []
+    for j in range(1, FUTURE_SLOTS + 1):
+        start_f = step + SLOT_STRIDE * (j - 1) + 1
+        end_f = step + SLOT_STRIDE * j + 1
+        slots.append(masks_all[start_f:end_f].max(axis=(0, 1)))
+    arr = np.stack(slots, axis=0).astype(np.float32) / 255.0
+    pooled = F.avg_pool2d(torch.from_numpy(arr).unsqueeze(1), kernel_size=4, stride=4).squeeze(1)
+    return pooled[:, :, :13].clamp(0.0, 1.0)
+
+
+class E025UnifiedSlowDataset(Dataset):
+    """E025 统一决策时刻 x[0..T] 慢环数据集（零外挂冷启动池、零额外加权、全量无验证拆分）。
+
+    窗口范围：step in range(0, T - 15, sample_stride)，即 t = 0 .. T - 16。
+    统一相位索引：slot, r = divmod(step, 4)：
+      - history: slot == 0 取 [0, 0, 0]；slot >= 1 取 (slot - [2, 1, 0]).clamp_min(1)
+      - future:  latents[r][slot + 1 : slot + 5]（严格覆盖 x[t+1..t+16]）
+      - action:  actions[t : t+16]，经 action_normalizer.forward(...).clamp(-1.0, 1.0)
+      - proprio: proprio_all[t]，经 state_normalizer.forward(...)（与线上一致不单边裁剪）
+      - exo_hist: build_causal_3slot_exo(exo_14, t)（t < 4 全零，t >= 4 严格因果 3 槽）
+      - task_roi_fut: pool_task_roi_unified_to_14x13(masks_all, t)
+    """
+
+    def __init__(
+        self,
+        manifest_jsonl: Path,
+        *,
+        text_root: Path = DEFAULT_TEXT_ROOT,
+        stats_path: Path = DYNAMIC_STATS,
+        suites: tuple[str, ...] = SUITES,
+        history_offsets: tuple[int, int, int] = (2, 1, 0),
+        sample_stride: int = 1,
+        load_exo: bool = True,
+        load_roi: bool = True,
+        require_flow_provenance: bool = False,
+        expected_f1_checkpoint: Path | None = None,
+        expected_f1_status: str = F1_STATUS_ORIGINAL_E022,
+        mask_action_loss: bool = False,
+    ):
+        if sample_stride not in (1, SLOT_STRIDE):
+            raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
+        self.manifest_path = Path(manifest_jsonl).resolve(strict=True)
+        self.text_root = Path(text_root).resolve(strict=True)
+        self.history_offsets = torch.tensor(history_offsets)
+        self.sample_stride = int(sample_stride)
+        self.load_exo = bool(load_exo)
+        self.load_roi = bool(load_roi)
+        self.mask_action_loss = bool(mask_action_loss)
+        if require_flow_provenance and not self.load_exo:
+            require_flow_provenance = False
+        if require_flow_provenance and expected_f1_checkpoint is None:
+            raise ValueError("启用 require_flow_provenance=True 时必须显式指定 expected_f1_checkpoint。")
+        self.require_flow_provenance = bool(require_flow_provenance)
+        self.expected_f1_checkpoint = Path(expected_f1_checkpoint).resolve() if expected_f1_checkpoint is not None else None
+        self.expected_f1_status = str(expected_f1_status)
+
+        rows = _read_jsonl(self.manifest_path)
+        seen_ids: set[str] = set()
+        self.episodes: list[dict[str, Any]] = []
+        self.ends: list[int] = []
+        num_samples = 0
+        for row in rows:
+            suite = str(row["suite"])
+            if suite not in suites:
+                continue
+            iid = str(row["item_id"])
+            if iid in seen_ids:
+                raise ValueError(f"清单存在重复 item_id：{iid}")
+            seen_ids.add(iid)
+            if row.get("terminal_verified") is not True:
+                raise ValueError(f"{iid} 的 terminal_verified={row.get('terminal_verified')!r}，拒绝入训。")
+            T = int(row["steps"])
+            if T < ACTION_HORIZON:
+                raise ValueError(f"{iid} steps={T} < {ACTION_HORIZON}")
+            lat_p = Path(row["latents_unified_path"])
+            meta_p = Path(row["meta_unified_path"])
+            exo_p = Path(row["exo_14_unified_path"])
+            for label, req in (("latents_unified", lat_p), ("meta_unified", meta_p)):
+                if not req.is_file():
+                    raise FileNotFoundError(f"{iid} 缺少 {label}：{req}")
+            if self.load_exo:
+                if not exo_p.is_file():
+                    raise FileNotFoundError(f"{iid} 缺少 exo_14_unified：{exo_p}")
+                if self.require_flow_provenance:
+                    obj = torch.load(exo_p, map_location="cpu", weights_only=True)
+                    validate_flow14_provenance(
+                        obj,
+                        exo_p,
+                        expected_f1_checkpoint=self.expected_f1_checkpoint,
+                        expected_f1_status=self.expected_f1_status,
+                    )
+            windows = len(range(0, T - ACTION_HORIZON + 1, self.sample_stride))
+            ep = {
+                "item_id": iid,
+                "cond_key": str(row.get("cond_key", iid)),
+                "suite": suite,
+                "steps": T,
+                "windows": windows,
+                "source_group": str(row.get("source_group", "")),
+                "repaired_posthoc": bool(row.get("repaired_posthoc", False)),
+                "hdf5_path": str(row.get("hdf5_path", "")),
+                "obs_init_path": str(row.get("obs_init_path", "")),
+                "roi_path": str(row.get("roi_path", "")),
+                "lat_p": lat_p,
+                "meta_p": meta_p,
+                "exo_p": exo_p,
+            }
+            self.episodes.append(ep)
+            num_samples += windows
+            self.ends.append(num_samples)
+
+        if not self.episodes:
+            raise RuntimeError(f"E025UnifiedSlowDataset 未加载到任何轨迹：{self.manifest_path}")
+
+        stats = load_dataset_stats_from_json(str(Path(stats_path).resolve(strict=True)))
+        shapes = {key: [{"key": "default"}] for key in ("action", "state")}
+        normalizer = LinearNormalizer(shapes, False, "min/max", None, stats)
+        self.action_normalizer = normalizer.normalizers["action"]["default"]
+        self.state_normalizer = normalizer.normalizers["state"]["default"]
+
+    def dataset_summary(self) -> dict[str, Any]:
+        speed_wins: Counter[str] = Counter()
+        for e in self.episodes:
+            for tag in ("__s003__", "__s006__", "__s009__"):
+                if tag in e["item_id"]:
+                    speed_wins[tag.strip("_")] += e["windows"]
+                    break
+        total_w = self.ends[-1]
+        return {
+            "manifest": str(self.manifest_path),
+            "episodes": len(self.episodes),
+            "windows": total_w,
+            "sample_stride": self.sample_stride,
+            "source_groups": len({e["source_group"] for e in self.episodes if e["source_group"]}),
+            "by_suite": dict(sorted(Counter(e["suite"] for e in self.episodes).items())),
+            "speed_windows": dict(sorted(speed_wins.items())),
+            "natural_t0_window_ratio": round(len(self.episodes) / max(total_w, 1), 6),
+            "repaired_posthoc_count": sum(1 for e in self.episodes if e["repaired_posthoc"]),
+            "load_exo": self.load_exo,
+            "load_roi": self.load_roi,
+            "mask_action_loss": self.mask_action_loss,
+        }
+
+    def __len__(self) -> int:
+        return self.ends[-1]
+
+    @lru_cache(maxsize=256)
+    def _load_meta(self, episode_idx: int) -> dict[str, Any]:
+        e = self.episodes[episode_idx]
+        T = e["steps"]
+        with np.load(e["meta_p"], allow_pickle=False) as d:
+            proprio_all = np.asarray(d["proprio_all"], dtype=np.float32)
+            actions = np.asarray(d["actions"], dtype=np.float32)
+            masks_all = np.asarray(d["masks_all"], dtype=np.uint8) if self.load_roi else None
+            language = str(d["language"])
+            demo_key = str(d["demo_key"])
+        if proprio_all.shape != (T + 1, 8) or actions.shape != (T, 7):
+            raise ValueError(f"{e['item_id']} meta 形状异常：proprio={proprio_all.shape}, actions={actions.shape}, T={T}")
+        if masks_all is not None and (masks_all.ndim != 4 or masks_all.shape[0] != T + 1 or masks_all.shape[2:] != (56, 56)):
+            raise ValueError(f"{e['item_id']} masks_all 形状异常：{masks_all.shape}")
+        return {
+            "proprio_all": torch.from_numpy(proprio_all),
+            "actions": torch.from_numpy(actions),
+            "masks_all": masks_all,
+            "language": language,
+            "demo_key": demo_key,
+        }
+
+    @lru_cache(maxsize=256)
+    def _load_latents(self, episode_idx: int) -> dict[int, dict[str, torch.Tensor]]:
+        obj = torch.load(self.episodes[episode_idx]["lat_p"], map_location="cpu", weights_only=True)
+        return obj["phases"]
+
+    @lru_cache(maxsize=256)
+    def _load_exo14(self, episode_idx: int) -> torch.Tensor:
+        obj = torch.load(self.episodes[episode_idx]["exo_p"], map_location="cpu", weights_only=True)
+        return obj["exo_14"]
+
+    @lru_cache(maxsize=128)
+    def _load_context(self, language: str) -> tuple[torch.Tensor, torch.Tensor]:
+        prompt = DEFAULT_PROMPT.format(task=language)
+        filename = f"{hashlib.sha256(prompt.encode('utf-8')).hexdigest()}.t5_len128.wan22ti2v5b.pt"
+        path = self.text_root / filename
+        if not path.is_file():
+            raise FileNotFoundError(f"缺少 T5 文本缓存：{path}（task={language}）")
+        encoded = torch.load(path, map_location="cpu", weights_only=True)
+        mask = encoded["mask"].bool()
+        return encoded["context"].masked_fill(~mask.unsqueeze(1), 0), torch.ones_like(mask)
+
+    def get_episode_step(self, episode_idx: int, step: int) -> dict[str, Any]:
+        e = self.episodes[episode_idx]
+        T = e["steps"]
+        if step < 0 or step > T - ACTION_HORIZON:
+            raise IndexError(f"{e['item_id']}: step={step} out of [0, {T - ACTION_HORIZON}]")
+        slot, r = divmod(step, SLOT_STRIDE)
+
+        meta = self._load_meta(episode_idx)
+        latents = self._load_latents(episode_idx)[r]["latents"]
+        if slot == 0:
+            hist_idx = torch.zeros_like(self.history_offsets)
+        else:
+            hist_idx = (slot - self.history_offsets).clamp_min(1)
+        history = latents[hist_idx].transpose(0, 1)
+        future = latents[slot + 1 : slot + 1 + FUTURE_SLOTS].transpose(0, 1)
+        if future.shape[1] != FUTURE_SLOTS:
+            raise RuntimeError(f"{e['item_id']} step={step} (slot={slot}, r={r}): future shape {future.shape}")
+
+        raw_action = meta["actions"][step : step + ACTION_HORIZON]
+        action_norm = self.action_normalizer.forward(raw_action).clamp(-1.0, 1.0)
+        proprio_raw = meta["proprio_all"][step]
+        proprio_norm = self.state_normalizer.forward(proprio_raw)
+
+        if self.load_exo:
+            exo_in = self._load_exo14(episode_idx)
+            exo_hist = build_causal_3slot_exo(exo_in, step)
+            max_idx = exo_in.shape[0] - 1
+            raw_fut = [step + SLOT_STRIDE * (k - 1) for k in range(1, FUTURE_SLOTS + 1)]
+            raw_fut_next = [step + SLOT_STRIDE * k for k in range(1, FUTURE_SLOTS + 1)]
+            exo_fut = exo_in[[min(max(i, 0), max_idx) for i in raw_fut]]
+            exo_fut_next = exo_in[[min(max(i, 0), max_idx) for i in raw_fut_next]]
+            exo_fut_next_valid = torch.tensor([0 <= i <= max_idx for i in raw_fut_next], dtype=torch.bool)
+        else:
+            exo_hist = torch.zeros((3, 2, 14, 14), dtype=torch.float16)
+            exo_fut = torch.zeros((FUTURE_SLOTS, 2, 14, 14), dtype=torch.float16)
+            exo_fut_next = torch.zeros((FUTURE_SLOTS, 2, 14, 14), dtype=torch.float16)
+            exo_fut_next_valid = torch.zeros((FUTURE_SLOTS,), dtype=torch.bool)
+
+        if self.load_roi and meta["masks_all"] is not None:
+            task_roi_fut = pool_task_roi_unified_to_14x13(meta["masks_all"], step)
+        else:
+            task_roi_fut = torch.zeros((FUTURE_SLOTS, 14, 13), dtype=torch.float32)
+
+        context, context_mask = self._load_context(meta["language"])
+        return {
+            "history": history,
+            "future": future,
+            "action": action_norm,
+            "action_raw": raw_action,
+            "proprio": proprio_norm,
+            "proprio_raw": proprio_raw,
+            "context": context,
+            "context_mask": context_mask,
+            "exo_hist": exo_hist,
+            "exo_fut": exo_fut,
+            "exo_fut_next": exo_fut_next,
+            "exo_fut_next_valid": exo_fut_next_valid,
+            "task_roi_fut": task_roi_fut,
+            "action_loss_mask": torch.tensor(0.0 if self.mask_action_loss else 1.0, dtype=torch.float32),
+            "episode_index": episode_idx,
+            "control_step": step,
+        }
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        episode_idx = bisect_right(self.ends, index)
+        first_index = self.ends[episode_idx - 1] if episode_idx else 0
+        step = self.sample_stride * (index - first_index)
+        return self.get_episode_step(episode_idx, step)

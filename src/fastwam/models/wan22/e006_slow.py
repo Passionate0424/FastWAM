@@ -1,8 +1,10 @@
 import math
 from functools import partial
+from pathlib import Path
 
 import torch
 from fastwam.datasets.lerobot.e006_dataset import FUTURE_SLOTS
+from fastwam.paths import ORIGINAL_SINGLE_FRAME_CKPT
 from einops import rearrange
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
@@ -22,8 +24,8 @@ DELAY_POOL = (0, 2, 4, 4, 4, 6, 6, 6)
 
 
 def load_slow(config_dir, checkpoint_path, group, *, text_encoder):
-    if checkpoint_path.resolve() != (config_dir.parents[3] / "weights/libero-dynamic/fastwam_joint/original_single_frame/step_034720.pt").resolve():
-        raise ValueError("E008 的起点必须是官方原版单帧检查点 step_034720.pt。")
+    if Path(checkpoint_path).resolve() != ORIGINAL_SINGLE_FRAME_CKPT.resolve():
+        raise ValueError("E008/Clean-A0 的起点必须是官方原版单帧检查点 step_034720.pt。")
     with initialize_config_dir(version_base="1.3", config_dir=str(config_dir)):
         cfg = compose(config_name="sim_libero", overrides=[
             "task=libero_joint_2cam224_1e-4", "model=fastwam_joint", "model.skip_dit_load_from_pretrain=true",
@@ -176,7 +178,15 @@ class E006Slow(nn.Module):
         rest = pool.repeat(repeats)[torch.randperm(repeats * len(pool))[:rest_count]]
         return torch.cat((first, rest))
 
-    def forward(self, batch, state_normalizer=None, *, zero_baseline=False):
+    def sample_clean_a0_ta(self, size: int) -> torch.Tensor:
+        """Sample full-batch action timesteps with strictly min(4, size) pure-noise endpoints, randomly permuted."""
+        device, dtype = self.base.device, self.base.torch_dtype
+        action_sched = self.base.train_action_scheduler
+        ta = action_sched.sample_training_t(size, device, dtype)
+        ta[: min(4, size)] = action_sched.num_train_timesteps
+        return ta[torch.randperm(size, device=device)]
+
+    def forward(self, batch, state_normalizer=None, *, zero_baseline=False, ta=None):
         device, dtype = self.base.device, self.base.torch_dtype
         history = batch["history"].to(device, dtype=dtype, non_blocking=True)
         future = batch["future"].to(device, dtype=dtype, non_blocking=True)
@@ -195,8 +205,10 @@ class E006Slow(nn.Module):
 
         video_sched, action_sched = self.base.train_video_scheduler, self.base.train_action_scheduler
         tv = torch.full((size,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
-        ta = action_sched.sample_training_t(size, device, dtype)
-        ta[:min(4, size)] = action_sched.num_train_timesteps
+        if ta is None:
+            ta = self.sample_clean_a0_ta(size)
+        else:
+            ta = ta.to(device=device, dtype=dtype)
         video_noise, action_noise = torch.randn_like(future), torch.randn_like(action)
         clean = torch.arange(action.shape[1], device=device)[None, :] < delays.to(device)[:, None]
         video_target = video_sched.training_target(future, video_noise, tv).float()
