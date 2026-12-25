@@ -178,13 +178,21 @@ class E006Slow(nn.Module):
         rest = pool.repeat(repeats)[torch.randperm(repeats * len(pool))[:rest_count]]
         return torch.cat((first, rest))
 
-    def sample_clean_a0_ta(self, size: int) -> torch.Tensor:
-        """Sample full-batch action timesteps with strictly min(4, size) pure-noise endpoints, randomly permuted."""
+    def sample_clean_a0_ta(self, size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sample full-batch action timesteps with strictly min(4, size) forced pure-noise endpoints.
+
+        Returns (ta, forced_endpoint_mask) after random permutation so callers verify the forced-endpoint
+        count via the boolean mask (immune to BF16 rounding of continuous samples to 1000.0).
+        """
         device, dtype = self.base.device, self.base.torch_dtype
         action_sched = self.base.train_action_scheduler
+        n_forced = min(4, size)
         ta = action_sched.sample_training_t(size, device, dtype)
-        ta[: min(4, size)] = action_sched.num_train_timesteps
-        return ta[torch.randperm(size, device=device)]
+        forced = torch.zeros((size,), dtype=torch.bool, device=device)
+        ta[:n_forced] = action_sched.num_train_timesteps
+        forced[:n_forced] = True
+        perm = torch.randperm(size, device=device)
+        return ta[perm], forced[perm]
 
     def forward(self, batch, state_normalizer=None, *, zero_baseline=False, ta=None):
         device, dtype = self.base.device, self.base.torch_dtype
@@ -206,7 +214,7 @@ class E006Slow(nn.Module):
         video_sched, action_sched = self.base.train_video_scheduler, self.base.train_action_scheduler
         tv = torch.full((size,), float(video_sched.num_train_timesteps), device=device, dtype=dtype)
         if ta is None:
-            ta = self.sample_clean_a0_ta(size)
+            ta, _ = self.sample_clean_a0_ta(size)
         else:
             ta = ta.to(device=device, dtype=dtype)
         video_noise, action_noise = torch.randn_like(future), torch.randn_like(action)
