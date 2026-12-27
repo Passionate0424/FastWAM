@@ -173,6 +173,8 @@ def step_effective_batch_e021(
     lr_mult: float,
     grad_clip: float = 1.0,
     sampled: dict[str, torch.Tensor] | None = None,
+    dry_run_only_grad: bool = False,
+    dry_run_grad_keys: tuple[str, ...] | None = None,
 ) -> dict:
     bs = int(batch["history"].shape[0])
     if bs % micro_batch_size != 0:
@@ -260,6 +262,19 @@ def step_effective_batch_e021(
     acc["motion_orig_prior_l2"] = (o_p_l2 / o_cnt) if o_cnt > 0.0 else None
     acc["motion_surf_l2"] = (s_l2 / s_cnt) if s_cnt > 0.0 else None
     acc["motion_surf_prior_l2"] = (s_p_l2 / s_cnt) if s_cnt > 0.0 else None
+
+    if dry_run_only_grad:
+        keys_g = sorted(dry_run_grad_keys) if dry_run_grad_keys is not None else sorted(trainable)
+        gvec = torch.cat([
+            (trainable[k].grad.detach().float().reshape(-1) if trainable[k].grad is not None
+             else torch.zeros(trainable[k].numel(), device=model.base.device, dtype=torch.float32))
+            for k in keys_g
+        ])
+        for p in trainable.values():
+            p.grad = None
+        optimizer.zero_grad(set_to_none=True)
+        acc["dry_run_grad_vec"] = gvec
+        return acc
 
     ad_stats = check_e021_gradients(model, trainable, zero_streaks, opt_step=opt_step)
     v_sq, a_sq, e_sq = 0.0, 0.0, 0.0

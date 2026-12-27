@@ -442,6 +442,7 @@ class E023SlowDataset(Dataset):
         self.expected_f1_checkpoint = Path(expected_f1_checkpoint).resolve() if expected_f1_checkpoint is not None else None
         self.expected_f1_status = str(expected_f1_status)
         self.coldstart_dir = Path(coldstart_dir).resolve(strict=True) if coldstart_dir is not None else None
+        self.load_exo = True
         self.mask_action_loss = bool(mask_action_loss)
         self.motion_max_objects = int(motion_max_objects)
         if motion_gt_pt is not None:
@@ -561,18 +562,6 @@ class E023SlowDataset(Dataset):
             if not torch.equal(phase["frame_indices"], expected) or phase["latents"].shape != (len(expected), 48, 14, 28):
                 raise ValueError(f"{e['latp']} 相位 {offset} 潜槽未对齐。")
         return obj["phases"]
-
-    @lru_cache(maxsize=256)
-    def _load_opening(self, episode_idx: int) -> torch.Tensor:
-        e = self.episodes[episode_idx]
-        obj = torch.load(e["lat_open"], map_location="cpu", weights_only=True, mmap=True)
-        expected = torch.arange(SLOT_STRIDE, dtype=torch.long)
-        if int(obj["num_frames"]) != e["steps"] or not torch.equal(obj["frame_indices"], expected):
-            raise ValueError(f"{e['lat_open']} 开局 0..3 潜槽帧索引未对齐。")
-        lat = obj["latents"]
-        if lat.shape != (SLOT_STRIDE, 48, 14, 28):
-            raise ValueError(f"{e['lat_open']} 开局 0..3 潜槽形状异常：{lat.shape}")
-        return lat
 
     @lru_cache(maxsize=256)
     def _load_flow14(self, episode_idx: int) -> torch.Tensor:
@@ -706,10 +695,7 @@ class E023SlowDataset(Dataset):
             "exo_fut_next": exo_fut_next,
             "exo_fut_next_valid": exo_fut_next_valid,
             "task_roi_fut": task_roi_fut,
-            "action_loss_mask": torch.tensor(
-                1.0 if (self.self_action_mode == "all" or (self.self_action_mode == "t0_only" and step == 0)) else 0.0,
-                dtype=torch.float32,
-            ),
+            "action_loss_mask": torch.tensor(0.0 if self.mask_action_loss else 1.0, dtype=torch.float32),
             "episode_index": episode_idx,
             "control_step": step,
             **mot,
