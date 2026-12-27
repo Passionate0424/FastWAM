@@ -198,6 +198,7 @@ class E23Slow(E21Slow):
         sampled: dict[str, torch.Tensor] | None = None,
         return_loss_terms: bool = False,
         motion_norm_denom: float | None = None,
+        action_norm_denom: float | None = None,
     ):
         device, dtype = self.base.device, self.base.torch_dtype
         history = batch["history"].to(device, dtype=dtype, non_blocking=True)
@@ -279,7 +280,13 @@ class E23Slow(E21Slow):
             if w.shape != (size,):
                 raise ValueError(f"action_loss_mask 形状 {tuple(w.shape)} != ({size},)")
             w_sum = w.sum()
-            action_mse = (per_sample_act * w).sum() / w_sum if w_sum.item() > 0.0 else (per_sample_act.sum() * 0.0)
+            if action_norm_denom is not None:
+                denom_a = float(action_norm_denom)
+                if denom_a <= 0.0:
+                    raise ValueError(f"global action_norm_denom 必须 > 0，实得 {denom_a}")
+                action_mse = (per_sample_act * w).sum() / denom_a if w_sum.item() > 0.0 else (per_sample_act.sum() * 0.0)
+            else:
+                action_mse = (per_sample_act * w).sum() / w_sum if w_sum.item() > 0.0 else (per_sample_act.sum() * 0.0)
             action_unmasked_mse = per_sample_act.detach().mean()
             action_mask_sum = w_sum.detach()
         else:
@@ -333,6 +340,8 @@ class E23Slow(E21Slow):
         metrics = {
             "non_motion_loss": non_motion_loss.detach(),
             "non_motion_loss_tensor": non_motion_loss,
+            "video_loss_tensor": video_loss,
+            "action_term_exact": term_action,
             "motion_term_exact": term_motion,
             "video_loss": video_loss.detach(),
             "action_loss": term_action.detach(),

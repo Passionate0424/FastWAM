@@ -28,6 +28,7 @@ from ...paths import (
     OFFICIAL_FASTWAM_ROOT as DEFAULT_OFFICIAL_ROOT,
     OFFICIAL_FLOW14_ROOT as DEFAULT_OFFICIAL_FLOW14_ROOT,
     OFFICIAL_LATENTS_ROOT as DEFAULT_OFFICIAL_LATENTS_ROOT,
+    OFFICIAL_OPENING_ROOT as DEFAULT_OFFICIAL_OPENING_ROOT,
     OFFICIAL_TEXT_CACHE as DEFAULT_TEXT_ROOT,
     SYNC_GT_1800_ROOT,
 )
@@ -562,6 +563,18 @@ class E023SlowDataset(Dataset):
         return obj["phases"]
 
     @lru_cache(maxsize=256)
+    def _load_opening(self, episode_idx: int) -> torch.Tensor:
+        e = self.episodes[episode_idx]
+        obj = torch.load(e["lat_open"], map_location="cpu", weights_only=True, mmap=True)
+        expected = torch.arange(SLOT_STRIDE, dtype=torch.long)
+        if int(obj["num_frames"]) != e["steps"] or not torch.equal(obj["frame_indices"], expected):
+            raise ValueError(f"{e['lat_open']} 开局 0..3 潜槽帧索引未对齐。")
+        lat = obj["latents"]
+        if lat.shape != (SLOT_STRIDE, 48, 14, 28):
+            raise ValueError(f"{e['lat_open']} 开局 0..3 潜槽形状异常：{lat.shape}")
+        return lat
+
+    @lru_cache(maxsize=256)
     def _load_flow14(self, episode_idx: int) -> torch.Tensor:
         e = self.episodes[episode_idx]
         obj = torch.load(e["fl14"], map_location="cpu", weights_only=True)
@@ -693,7 +706,10 @@ class E023SlowDataset(Dataset):
             "exo_fut_next": exo_fut_next,
             "exo_fut_next_valid": exo_fut_next_valid,
             "task_roi_fut": task_roi_fut,
-            "action_loss_mask": torch.tensor(0.0 if self.mask_action_loss else 1.0, dtype=torch.float32),
+            "action_loss_mask": torch.tensor(
+                1.0 if (self.self_action_mode == "all" or (self.self_action_mode == "t0_only" and step == 0)) else 0.0,
+                dtype=torch.float32,
+            ),
             "episode_index": episode_idx,
             "control_step": step,
             **mot,
@@ -720,10 +736,13 @@ class E023Official1800Dataset(Dataset):
         include_empty_motion: bool = False,
         motion_max_objects: int = 4,
         load_exo: bool = True,
+        include_opening_0to3: bool = False,
+        opening_root: Path | None = None,
     ):
         if sample_stride not in (1, SLOT_STRIDE):
             raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
         self.load_exo = bool(load_exo)
+        self.include_opening_0to3 = bool(include_opening_0to3)
         if require_flow_provenance and not self.load_exo:
             require_flow_provenance = False
         if require_flow_provenance and expected_f1_checkpoint is None:
@@ -731,6 +750,11 @@ class E023Official1800Dataset(Dataset):
         self.dataset_root = Path(dataset_root).resolve(strict=True)
         self.latent_root = Path(latent_root).resolve(strict=True)
         self.phase_root = self.latent_root.parent / "latents_phases"
+        self.opening_root = (
+            (Path(opening_root) if opening_root is not None else DEFAULT_OFFICIAL_OPENING_ROOT).resolve(strict=True)
+            if self.include_opening_0to3
+            else None
+        )
         self.flow14_root = Path(flow14_root).resolve(strict=True) if self.load_exo else Path(flow14_root)
         self.text_root = Path(text_root).resolve(strict=True)
         self.history_offsets = torch.tensor(history_offsets)
@@ -752,7 +776,8 @@ class E023Official1800Dataset(Dataset):
             for row in rows:
                 ep_idx = int(row["episode_index"])
                 steps = int(row["length"])
-                windows = len(range(SLOT_STRIDE, steps - ACTION_HORIZON, self.sample_stride))
+                start_step = 0 if self.include_opening_0to3 else SLOT_STRIDE
+                windows = len(range(start_step, steps - ACTION_HORIZON, self.sample_stride))
                 if windows <= 0:
                     raise ValueError(f"{suite}/{ep_idx} 不足以生成一个 16 步动作窗口（steps={steps}）。")
                 data_path = suite_dir / info["data_path"].format(
@@ -761,8 +786,11 @@ class E023Official1800Dataset(Dataset):
                 )
                 lat0 = self.latent_root / suite / f"episode_{ep_idx:06d}.pt"
                 latp = self.phase_root / suite / f"episode_{ep_idx:06d}.pt"
+                lat_open = (self.opening_root / suite / f"episode_{ep_idx:06d}.pt") if self.include_opening_0to3 else None
                 fl14 = self.flow14_root / suite / f"episode_{ep_idx:06d}.pt"
                 reqs = (("data_path", data_path), ("lat0", lat0)) + ((("fl14", fl14),) if self.load_exo else ())
+                if lat_open is not None:
+                    reqs = reqs + (("lat_open", lat_open),)
                 for key_name, req in reqs:
                     if not req.is_file():
                         raise FileNotFoundError(f"official {suite}/{ep_idx} 缺少 {key_name}：{req}")
@@ -784,6 +812,7 @@ class E023Official1800Dataset(Dataset):
                     "data_path": data_path,
                     "lat0": lat0,
                     "latp": latp,
+                    "lat_open": lat_open,
                     "fl14": fl14,
                 })
                 num_samples += windows
@@ -806,6 +835,8 @@ class E023Official1800Dataset(Dataset):
             "flow_provenance_verified": self.require_flow_provenance,
             "dataset_root": str(self.dataset_root),
             "latent_root": str(self.latent_root),
+            "include_opening_0to3": self.include_opening_0to3,
+            "opening_root": (str(self.opening_root) if self.opening_root is not None else None),
             "flow14_root": str(self.flow14_root),
         }
 
@@ -848,6 +879,18 @@ class E023Official1800Dataset(Dataset):
         return obj["phases"]
 
     @lru_cache(maxsize=256)
+    def _load_opening(self, episode_idx: int) -> torch.Tensor:
+        e = self.episodes[episode_idx]
+        obj = torch.load(e["lat_open"], map_location="cpu", weights_only=True, mmap=True)
+        expected = torch.arange(SLOT_STRIDE, dtype=torch.long)
+        if int(obj["num_frames"]) != e["steps"] or not torch.equal(obj["frame_indices"], expected):
+            raise ValueError(f"{e['lat_open']} 开局 0..3 潜槽帧索引未对齐。")
+        lat = obj["latents"]
+        if lat.shape != (SLOT_STRIDE, 48, 14, 28):
+            raise ValueError(f"{e['lat_open']} 开局 0..3 潜槽形状异常：{lat.shape}")
+        return lat
+
+    @lru_cache(maxsize=256)
     def _load_flow14(self, episode_idx: int) -> torch.Tensor:
         e = self.episodes[episode_idx]
         obj = torch.load(e["fl14"], map_location="cpu", weights_only=True)
@@ -870,14 +913,31 @@ class E023Official1800Dataset(Dataset):
     def __getitem__(self, index: int) -> dict[str, Any]:
         episode_idx = bisect_right(self.ends, index)
         first_index = self.ends[episode_idx - 1] if episode_idx else 0
-        step = SLOT_STRIDE + self.sample_stride * (index - first_index)
-        slot, offset = divmod(step - SLOT_STRIDE, SLOT_STRIDE)
-
         actions, states, latents = self._load_episode(episode_idx)
-        if offset:
-            latents = self._load_shifted(episode_idx)[offset]["latents"]
-        history = latents[(slot - self.history_offsets).clamp_min(0)].transpose(0, 1)
+        if self.include_opening_0to3:
+            step = self.sample_stride * (index - first_index)
+            slot, offset = divmod(step, SLOT_STRIDE)
+            if offset:
+                latents = self._load_shifted(episode_idx)[offset]["latents"]
+            open_slot = self._load_opening(episode_idx)[offset : offset + 1]
+            latents = torch.cat((open_slot, latents), dim=0)
+            # 严格对齐自采统一读取器与线上 StreamingWanVAE 主缓存：
+            # slot==0 (step in 0..3) 取 3 份首帧复制槽 [0,0,0]；
+            # slot>=1 (step>=4) 强制 clamp_min(1)，绝不把索引 0 的复制首帧混入 step>=4 历史。
+            if slot == 0:
+                hist_idxs = torch.zeros_like(self.history_offsets)
+            else:
+                hist_idxs = (slot - self.history_offsets).clamp_min(1)
+            history = latents[hist_idxs].transpose(0, 1)
+        else:
+            step = SLOT_STRIDE + self.sample_stride * (index - first_index)
+            slot, offset = divmod(step - SLOT_STRIDE, SLOT_STRIDE)
+            if offset:
+                latents = self._load_shifted(episode_idx)[offset]["latents"]
+            history = latents[(slot - self.history_offsets).clamp_min(0)].transpose(0, 1)
         future = latents[slot + 1:slot + 1 + FUTURE_SLOTS].transpose(0, 1)
+        if future.shape[1] != FUTURE_SLOTS:
+            raise RuntimeError(f"official ep={episode_idx} step={step} (slot={slot}, offset={offset}): future shape {future.shape}")
 
         # 官方 Parquet 第 t 行存 (obs_after[t], a[t])，a[t] 已在 obs_after[t] 之前执行完毕；
         # 与 E023SlowDataset 的 next_actions[step:step+16] 统一，从 obs_after[step] 出发的下一步动作是 actions[step+1:step+1+16]。
@@ -980,16 +1040,26 @@ class E025UnifiedSlowDataset(Dataset):
         expected_f1_checkpoint: Path | None = None,
         expected_f1_status: str = F1_STATUS_ORIGINAL_E022,
         mask_action_loss: bool = False,
+        self_action_mode: str | None = None,
     ):
         if sample_stride not in (1, SLOT_STRIDE):
             raise ValueError(f"仅支持 sample_stride in (1, 4)，实得 {sample_stride}")
+        if self_action_mode is None:
+            resolved_act_mode = "none" if mask_action_loss else "all"
+        else:
+            if self_action_mode not in ("all", "t0_only", "none"):
+                raise ValueError(f"不支持的 self_action_mode={self_action_mode!r}，期望 all/t0_only/none")
+            if mask_action_loss and self_action_mode != "none":
+                raise ValueError(f"mask_action_loss=True 与 self_action_mode={self_action_mode!r} 冲突")
+            resolved_act_mode = self_action_mode
         self.manifest_path = Path(manifest_jsonl).resolve(strict=True)
         self.text_root = Path(text_root).resolve(strict=True)
         self.history_offsets = torch.tensor(history_offsets)
         self.sample_stride = int(sample_stride)
         self.load_exo = bool(load_exo)
         self.load_roi = bool(load_roi)
-        self.mask_action_loss = bool(mask_action_loss)
+        self.self_action_mode = resolved_act_mode
+        self.mask_action_loss = (resolved_act_mode == "none")
         if require_flow_provenance and not self.load_exo:
             require_flow_provenance = False
         if require_flow_provenance and expected_f1_checkpoint is None:
@@ -1082,6 +1152,7 @@ class E025UnifiedSlowDataset(Dataset):
             "repaired_posthoc_count": sum(1 for e in self.episodes if e["repaired_posthoc"]),
             "load_exo": self.load_exo,
             "load_roi": self.load_roi,
+            "self_action_mode": self.self_action_mode,
             "mask_action_loss": self.mask_action_loss,
         }
 
@@ -1189,7 +1260,10 @@ class E025UnifiedSlowDataset(Dataset):
             "exo_fut_next": exo_fut_next,
             "exo_fut_next_valid": exo_fut_next_valid,
             "task_roi_fut": task_roi_fut,
-            "action_loss_mask": torch.tensor(0.0 if self.mask_action_loss else 1.0, dtype=torch.float32),
+            "action_loss_mask": torch.tensor(
+                1.0 if (self.self_action_mode == "all" or (self.self_action_mode == "t0_only" and step == 0)) else 0.0,
+                dtype=torch.float32,
+            ),
             "episode_index": episode_idx,
             "control_step": step,
         }

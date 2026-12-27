@@ -195,26 +195,44 @@ def step_effective_batch_e021(
     mot_cnt_tot, mot_loss_weighted = 0.0, 0.0
     o_l2, o_p_l2, o_cnt, s_l2, s_p_l2, s_cnt = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     batch_mot_denom = float(batch["motion_gt_mask"].sum().item()) if "motion_gt_mask" in batch else None
+    batch_act_denom = float(batch["action_loss_mask"].sum().item()) if "action_loss_mask" in batch else None
+    if batch_act_denom is not None and batch_act_denom <= 0.0:
+        raise RuntimeError("整批有效动作窗口数 action_loss_mask 之和为 0，拒绝空动作反传。")
     for m_idx in range(n_micro):
         s, e = m_idx * micro_batch_size, (m_idx + 1) * micro_batch_size
         mb = slice_batch(batch, s, e)
         ms = slice_sampled(sampled, s, e)
-        extra_kw = {"motion_norm_denom": batch_mot_denom} if batch_mot_denom is not None else {}
+        extra_kw = {}
+        if batch_mot_denom is not None:
+            extra_kw["motion_norm_denom"] = batch_mot_denom
+        if batch_act_denom is not None:
+            extra_kw["action_norm_denom"] = batch_act_denom
         loss, parts = model(mb, sampled=ms, **extra_kw)
         if not torch.isfinite(loss).item():
             raise RuntimeError(f"训练微批 {m_idx} 出现非有限损失：{loss.item()}")
-        if batch_mot_denom is not None and "non_motion_loss_tensor" in parts and "motion_term_exact" in parts:
-            # 精确全批有效槽归一化：video+action 按微批等权，motion 按全批总有效槽数统一归一化
-            bw_loss = parts["non_motion_loss_tensor"] / float(n_micro) + parts["motion_term_exact"]
+        use_exact_act = (batch_act_denom is not None) and ("video_loss_tensor" in parts) and ("action_term_exact" in parts)
+        use_exact_mot = (batch_mot_denom is not None) and ("motion_term_exact" in parts)
+        if use_exact_act or use_exact_mot:
+            # 精确整批有效窗口归一化：video 按微批等权，action 按全批有效窗口总数 W_total 归一化，motion 按全批有效槽总数归一化
+            v_part = parts["video_loss_tensor"] / float(n_micro)
+            a_part = parts["action_term_exact"] if use_exact_act else (parts["action_term_exact"] / float(n_micro))
+            m_part = parts["motion_term_exact"] if use_exact_mot else (parts["motion_term_exact"] / float(n_micro))
+            bw_loss = v_part + a_part + m_part
             bw_loss.backward()
             acc["loss"] += float(bw_loss.detach().item())
-            acc["motion_loss"] += float(parts["motion_term_exact"].detach().item())
-            mot_loss_weighted += float(parts["l_motion"].item()) * batch_mot_denom
+            acc["action_loss"] += float(a_part.detach().item())
+            acc["action_mse"] += float(parts["action_mse"].item()) if use_exact_act else float(parts["action_mse"].item()) / n_micro
+            acc["motion_loss"] += float(m_part.detach().item())
+            if use_exact_mot:
+                mot_loss_weighted += float(parts["l_motion"].item()) * batch_mot_denom
+            for k in keys:
+                if k not in ("action_loss", "action_mse"):
+                    acc[k] += float(parts[k].item()) / n_micro
         else:
             (loss / float(n_micro)).backward()
             acc["loss"] += float(loss.detach().item()) / n_micro
-        for k in keys:
-            acc[k] += float(parts[k].item()) / n_micro
+            for k in keys:
+                acc[k] += float(parts[k].item()) / n_micro
         roi_sum_tot += float(parts["roi_err_sum"].item())
         roi_cnt_tot += float(parts["roi_err_count"].item())
         arm_sum_tot += float(parts["arm_err_sum"].item())
