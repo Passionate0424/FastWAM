@@ -126,6 +126,8 @@ def load_stage2_branches(
     否则保留旧 E024 的 task00-02 隔离校验。严格分离真实终局 ep_success 与短窗自举 bootstrap_value。
     """
     data = json.loads(summary_json.read_text(encoding="utf-8"))
+    if data.get("diagnostic_only") is True:
+        raise ValueError("诊断分支不可用于 PPO 训练")
     samples: list[dict] = []
     for anc in data["anchors"]:
         sid = str(anc["item_id"])
@@ -213,6 +215,8 @@ def load_stage2_branches(
 def load_win_protect_states(summary_json: Path, *, allowed_item_ids: set[str] | None = None) -> list[dict]:
     """提取全部重标 ref_success==1 锚点的无扰动 ref 分支，构成独立赢局均值保护池。"""
     data = json.loads(summary_json.read_text(encoding="utf-8"))
+    if data.get("diagnostic_only") is True:
+        raise ValueError("诊断分支不可用于 PPO 训练")
     out: list[dict] = []
     for anc in data["anchors"]:
         sid = str(anc["item_id"])
