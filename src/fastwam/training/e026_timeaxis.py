@@ -6,6 +6,7 @@ RNG; adds independent time-axis parameter groups with empty optimizer state.
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
@@ -488,7 +489,10 @@ def restore_e026_resume_state(
         raise RuntimeError(f"resume optimizer group count {len(opt_sd.get('param_groups', []))} != 11")
     # Free live optimizer tensors before loading the checkpoint copy; otherwise
     # load_state_dict keeps both sets on GPU and doubles optimizer memory.
+    # torch.save/state_dict leaves the old state behind a reference cycle, so
+    # clear() alone keeps GPU storage alive until an explicit GC pass.
     optimizer.state.clear()
+    gc.collect()
     optimizer.load_state_dict(opt_sd)
     torch.set_rng_state(rs["cpu_rng_state"])
     if torch.cuda.is_available():
