@@ -486,6 +486,9 @@ def restore_e026_resume_state(
     opt_sd = rs["optimizer"]
     if len(opt_sd.get("param_groups", [])) != 11:
         raise RuntimeError(f"resume optimizer group count {len(opt_sd.get('param_groups', []))} != 11")
+    # Free live optimizer tensors before loading the checkpoint copy; otherwise
+    # load_state_dict keeps both sets on GPU and doubles optimizer memory.
+    optimizer.state.clear()
     optimizer.load_state_dict(opt_sd)
     torch.set_rng_state(rs["cpu_rng_state"])
     if torch.cuda.is_available():
